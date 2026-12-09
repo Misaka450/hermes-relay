@@ -127,6 +127,18 @@ class GatewayChatClient(
 ) : GatewayProfileEditorClient {
     /** Hermes 1.0 canonical create accepts cli/tui/gui/acp/tool/oneshot; "webui" is rejected (4001). */
     private val sessionSource = "gui"
+
+    /**
+     * True once this socket's `gateway.ready` advertised a session authority
+     * (Hermes 1.0 canonical mode). On such a connection the server builds the
+     * agent lazily inside the first turn and never publishes a pre-submit
+     * `session.info` ready edge, so the legacy lazy-readiness barrier must not
+     * gate `prompt.submit` there (it self-deadlocks until timeout). Cleared
+     * whenever this socket closes; see [awaitSessionReadyIfRequired].
+     */
+    @Volatile
+    private var sessionAuthorityConnection: Boolean = false
+
     @Volatile
     private var profileDescribeSupported: Boolean? = null
     @Volatile
@@ -3746,6 +3758,19 @@ class GatewayChatClient(
         liveId: String,
         sessionResult: JsonObject? = null,
     ) {
+        // Hermes 1.0 canonical (session-authority) connections never publish a
+        // pre-submit ready edge: the agent is built lazily inside the first
+        // turn, and the authority's `session.info` publish only happens after
+        // `prompt.submit` admission. Gating the submit on that edge here
+        // self-deadlocks (the phone sat on "preparing session…" for the whole
+        // readiness timeout on 2026-12-09). On an authority connection,
+        // submit immediately; surface any build failure from the submit ack /
+        // turn events instead. The legacy lazy barrier below is unchanged for
+        // non-authority gateways, which DO publish the ready edge.
+        if (sessionAuthorityConnection) {
+            lazyLiveSessions.remove(liveId)
+            return
+        }
         sessionReadyFailures[liveId]?.let { throw GatewayPreflightException(it) }
         val lazy = (sessionResult?.get("info") as? JsonObject)?.booleanField("lazy") == true
         if (lazy) lazyLiveSessions += liveId
@@ -4028,6 +4053,14 @@ class GatewayChatClient(
         }
 
         if (type == "gateway.ready") {
+            // Hermes 1.0 advertises a bound session authority here; remember it
+            // for this socket so the readiness barrier can skip waiting for a
+            // pre-submit session.info edge the authority never sends (see
+            // awaitSessionReadyIfRequired). Sticky within the socket: a later
+            // ready frame without the flag must not downgrade the connection.
+            if (payload?.booleanField("session_authority") == true) {
+                sessionAuthorityConnection = true
+            }
             if (!ready.isCompleted) {
                 // Enqueue before releasing readiness: create/resume must never outrun this advertisement.
                 // No acknowledgement is needed; legacy gateways may return method-not-found.
@@ -4425,6 +4458,7 @@ class GatewayChatClient(
         webSocket = null
         connectedSocketProfile = null
         readySignal = null
+        sessionAuthorityConnection = false
         liveSessionId = null
         attachMethodForSocket = null
         commandsCatalogCache = null
@@ -4656,6 +4690,7 @@ class GatewayChatClient(
         webSocket = null
         connectedSocketProfile = null
         readySignal = null
+        sessionAuthorityConnection = false
         liveSessionId = null
         failSessionReadyWaiters("gateway socket closed")
         lazyLiveSessions.clear()

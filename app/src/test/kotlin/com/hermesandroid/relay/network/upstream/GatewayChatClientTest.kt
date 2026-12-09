@@ -264,6 +264,10 @@ class GatewayClientHarness(
     @Volatile
     var suppressGatewayReady: Boolean = false
 
+    /** Hermes 1.0 canonical mode: gateway.ready advertises a session authority. */
+    @Volatile
+    var gatewayReadySessionAuthority = false
+
     private val wsListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
             serverSockets.add(webSocket)
@@ -709,7 +713,17 @@ class GatewayClientHarness(
     }
 
     fun sendGatewayReady(webSocket: WebSocket) {
-        webSocket.send(eventFrame("gateway.ready", null, null))
+        if (gatewayReadySessionAuthority) {
+            webSocket.send(
+                eventFrame(
+                    "gateway.ready",
+                    buildJsonObject { put("session_authority", true) },
+                    null,
+                ),
+            )
+        } else {
+            webSocket.send(eventFrame("gateway.ready", null, null))
+        }
     }
 
     fun awaitRpc(method: String): JsonObject {
@@ -4789,6 +4803,24 @@ class GatewayChatClientTest {
 
         harness.awaitRpc("prompt.submit")
         assertTrue(r.preflightFailures.isEmpty())
+    }
+
+    @Test
+    fun `authority connection skips lazy readiness barrier and submits immediately`() {
+        // Hermes 1.0 canonical mode: gateway.ready advertises a session
+        // authority and the server NEVER publishes a pre-submit session.info
+        // ready edge (the agent is built inside the first turn). The client
+        // must submit straight away instead of deadlocking on the legacy
+        // barrier until the readiness timeout (2026-12-09 phone bug).
+        harness.gatewayReadySessionAuthority = true
+        harness.createdSessionLazy = true
+        val r = Recorder()
+
+        client.sendTurn(null, "hello", null, r.callbacks) { r.preflightFailures += it }
+
+        harness.awaitRpc("prompt.submit")
+        assertTrue(r.preflightFailures.isEmpty())
+        assertNull(client.preparingSessionId.value)
     }
 
     @Test
