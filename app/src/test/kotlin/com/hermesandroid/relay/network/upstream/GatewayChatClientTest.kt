@@ -1645,10 +1645,12 @@ class GatewayChatClientTest {
         val serverWs = harness.awaitServerSocket()
         harness.awaitRpc("prompt.submit")
 
-        // Verify the create carried the title and the stored id was reported.
+        // Verify the create carried no title (Hermes 1.0 treats `title` as a
+        // resume-by-title key; the first-message title must stay client-side)
+        // and the stored id was reported.
         val create = harness.awaitRpc("session.create")
         assertEquals("gui", (create["source"] as? JsonPrimitive)?.contentOrNull)
-        assertEquals("hello", (create["title"] as? JsonPrimitive)?.contentOrNull)
+        assertEquals(null, (create["title"] as? JsonPrimitive)?.contentOrNull)
 
         serverWs.send(harness.eventFrame("message.start", null, "live-1"))
         serverWs.send(

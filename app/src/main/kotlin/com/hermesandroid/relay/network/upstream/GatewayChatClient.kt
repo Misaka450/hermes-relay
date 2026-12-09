@@ -3702,7 +3702,15 @@ class GatewayChatClient(
             "session.create",
             buildJsonObject {
                 put("source", sessionSource)
-                if (!newSessionTitle.isNullOrBlank()) put("title", newSessionTitle)
+                // Fork fix (Hermes 1.0): never send the first-message auto-title
+                // on session.create. The 1.0 authority treats `title` as a
+                // resume-by-title key: a titled create resolves an existing row
+                // with that exact title and, for a legacy row this transport
+                // may not adopt, fails with `not_found` before any chat starts
+                // (seen live 2026-12-09 with title "你好" colliding with an old
+                // cli session). The display title still lives client-side
+                // (ChatViewModel.onSessionId) and autoTitle remains available
+                // for a best-effort Dashboard rename after create.
                 requestedProfile?.let { put("profile", it) }
                 // Only non-model draft settings may ride session.create. Model
                 // and provider always pass through confirmation-aware config.set
