@@ -4562,4 +4562,53 @@
     <string name="voice_settings_host_barge_in_desc">控制 Hermes 主机语音模式中的插话，不控制此手机的麦克风。请使用Listening 选项卡中的手机端插话。</string>
     <string name="voice_settings_speak_tool_updates">朗读工具提示</string>
     <string name="voice_settings_speak_tool_updates_desc">内置工具提示为英语。关闭后仍会朗读助手回复，但不会朗读这些提示。仅朗读最终答案也会使这些提示静音。</string>
+    <!-- Session diagnostics / dev previews (fork zh-Hans completion) -->
+    <string name="chat_debug_auth_unknown" translatable="false">登录状态尚未确认。</string>
+    <string name="chat_debug_authenticated" translatable="false">此连接已通过身份验证。</string>
+    <string name="chat_debug_close" translatable="false">关闭会话诊断</string>
+    <string name="chat_debug_connections" translatable="false">连接设置</string>
+    <string name="chat_debug_gateway" translatable="false">实时连接</string>
+    <string name="chat_debug_history_failed" translatable="false">无法刷新已保存的对话。</string>
+    <string name="chat_debug_history_loading" translatable="false">正在加载已保存的消息…</string>
+    <string name="chat_debug_init_recovery" translatable="false">Hermes 无法初始化该智能体。请先检查服务器运行状态和日志再重试；重新登录可能无法解决问题。</string>
+    <string name="chat_debug_open" translatable="false">打开会话诊断</string>
+    <string name="chat_debug_preparing" translatable="false">正在准备会话…</string>
+    <string name="chat_debug_preparing_detail" translatable="false">Hermes 正在初始化此会话，消息尚未发送。</string>
+    <string name="chat_debug_response" translatable="false">智能体回复</string>
+    <string name="chat_debug_response_active" translatable="false">正在等待当前回复完成。</string>
+    <string name="chat_debug_response_failed" translatable="false">请求失败，详情见下。</string>
+    <string name="chat_debug_response_idle" translatable="false">当前没有正在进行的回复。</string>
+    <string name="chat_debug_response_waiting" translatable="false">正在等待会话初始化。</string>
+    <string name="chat_debug_session" translatable="false">对话会话</string>
+    <string name="chat_debug_session_id" translatable="false">会话 · %1$s</string>
+    <string name="chat_debug_session_new" translatable="false">发送时将创建新会话。</string>
+    <string name="chat_debug_session_selected" translatable="false">已选中此会话。</string>
+    <string name="chat_debug_sign_in" translatable="false">仪表盘登录</string>
+    <string name="chat_debug_sign_in_needed" translatable="false">请登录后继续此对话。</string>
+    <string name="chat_debug_socket_connecting" translatable="false">正在打通与网关的连接…</string>
+    <string name="chat_debug_socket_idle" translatable="false">当前没有与网关的连接。</string>
+    <string name="chat_debug_socket_ready" translatable="false">网关已就绪，正在等待请求。</string>
+    <string name="chat_debug_socket_waiting" translatable="false">正在等待网关就绪…</string>
+    <string name="chat_debug_ticket" translatable="false">正在请求安全连接票据…</string>
+    <string name="chat_debug_title" translatable="false">会话诊断</string>
+    <string name="dashboard_gateway_topology" translatable="false">网关：%1$s · 配置文件：%2$s · 端口：%3$s</string>
+    <string name="dashboard_nous_terminal_warning" translatable="false">Hermes 主机上的 Nous 服务商登录需要处理。这与“管理”登录相互独立；聊天可通过其他已配置的服务商继续。</string>
+    <string name="dev_message_action" translatable="false">可操作错误预览</string>
+    <string name="dev_message_action_body" translatable="false">这是一条带较长说明的模拟错误。展开或滚动查看可读性；点“重试”只确认预览里的操作，不会联系服务器。</string>
+    <string name="dev_message_clear" translatable="false">清除预览</string>
+    <string name="dev_message_clear_desc" translatable="false">仅清除这些示例，真实的应用消息会保留。</string>
+    <string name="dev_message_error" translatable="false">错误预览</string>
+    <string name="dev_message_info" translatable="false">信息预览</string>
+    <string name="dev_message_preview_sample" translatable="false">显示一个应用主题示例。进度指示会保留，直至被替换或清除。</string>
+    <string name="dev_message_previews" translatable="false">消息预览</string>
+    <string name="dev_message_previews_desc" translatable="false">仅保存在本机的示例，使用应用真实的消息界面。不发送任何请求。离开此页面即清除示例。</string>
+    <string name="dev_message_progress" translatable="false">进度预览</string>
+    <string name="dev_message_retry" translatable="false">重试</string>
+    <string name="dev_message_retry_result" translatable="false">已选预览重试 — 未发送请求。</string>
+    <string name="dev_message_success" translatable="false">成功预览</string>
+    <string name="dev_message_warning" translatable="false">警告预览</string>
+    <string name="diag_gateway_heartbeat" translatable="false">网关循环：%1$s%2$s</string>
+    <string name="diag_no" translatable="false">否</string>
+    <string name="diag_toolsets_inventory" translatable="false">API 工具集：共 %1$d 个已启用 %2$d 个 · Relay 工具可见：%3$s</string>
+    <string name="diag_yes" translatable="false">是</string>
 </resources>
