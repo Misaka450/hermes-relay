@@ -143,6 +143,20 @@ class GatewayEventMapper(
             if (pendingInteraction == null) drainDeferredTerminalEvent()
             return
         }
+        if (type == "approval.cancelled") {
+            val pending = pendingInteraction
+            val expiries = approvalCancelledExpiries(payload)
+            for (expiry in expiries) {
+                if (pending != null && pending.matches(expiry)) {
+                    pending.ownershipToken.retired.set(true)
+                    pendingInteraction = null
+                }
+                callbacks.onInteractionExpired(expiry)
+            }
+            previousEventType = type
+            if (pendingInteraction == null) drainDeferredTerminalEvent()
+            return
+        }
         if (pendingInteraction != null && type in TERMINAL_EVENTS) {
             // A buffered/late terminal frame is not consent. Upstream blocks
             // the turn on an interaction, so hold the first terminal until an
@@ -557,8 +571,14 @@ class GatewayEventMapper(
                 kind = GatewayAsk.Kind.APPROVAL,
                 // Legacy approvals correlate per session. Only an admitted native
                 // frame supplies the typed request key through this internal marker.
-                requestId = payload.string("request_id").takeIf { payload.boolean("_server_request") == true },
+                // Hermes 1.0 event channel carries `prompt_id` instead of
+                // `request_id`; fall back to it so the canonical ask stays
+                // addressable (responds go down the generation-fenced path).
+                requestId = payload.string("request_id").takeIf { payload.boolean("_server_request") == true }
+                    ?: payload.string("prompt_id"),
                 serverRequest = payload.boolean("_server_request") == true,
+                promptId = payload.string("prompt_id"),
+                executionGeneration = payload.int("execution_generation"),
                 text = listOfNotNull(payload.string("command"), payload.string("description"))
                     .joinToString(" — ")
                     .ifBlank { "a command approval" },

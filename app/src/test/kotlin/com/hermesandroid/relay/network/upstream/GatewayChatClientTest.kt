@@ -1647,7 +1647,7 @@ class GatewayChatClientTest {
 
         // Verify the create carried the title and the stored id was reported.
         val create = harness.awaitRpc("session.create")
-        assertEquals("webui", (create["source"] as? JsonPrimitive)?.contentOrNull)
+        assertEquals("gui", (create["source"] as? JsonPrimitive)?.contentOrNull)
         assertEquals("hello", (create["title"] as? JsonPrimitive)?.contentOrNull)
 
         serverWs.send(harness.eventFrame("message.start", null, "live-1"))
@@ -2438,7 +2438,7 @@ class GatewayChatClientTest {
         harness.awaitRpc("prompt.submit")
 
         val resume = harness.awaitRpc("session.resume")
-        assertEquals("webui", (resume["source"] as? JsonPrimitive)?.contentOrNull)
+        assertEquals("gui", (resume["source"] as? JsonPrimitive)?.contentOrNull)
         assertEquals(
             "20260101_010101_aaaaaa",
             (resume["session_id"] as? JsonPrimitive)?.contentOrNull,
@@ -3153,8 +3153,9 @@ class GatewayChatClientTest {
         val resume = harness.awaitRpcCount("session.resume", 2).last()
         assertEquals("child-session", (resume["session_id"] as? JsonPrimitive)?.contentOrNull)
         assertEquals("operator", (resume["profile"] as? JsonPrimitive)?.contentOrNull)
-        assertEquals(true, (resume["lazy"] as? JsonPrimitive)?.booleanOrNull)
-        assertEquals(true, (resume["close_on_disconnect"] as? JsonPrimitive)?.booleanOrNull)
+        // Hermes 1.0 canonical resume has no lazy/close_on_disconnect keys.
+        assertFalse(resume.containsKey("lazy"))
+        assertFalse(resume.containsKey("close_on_disconnect"))
         assertEquals("live-child", watch.liveSessionId)
         assertTrue(watch.running)
         assertTrue(watch.historyTruncated)
@@ -3514,8 +3515,12 @@ class GatewayChatClientTest {
         val create = harness.awaitRpc("session.create")
         assertFalse(create.containsKey("model"))
         assertFalse(create.containsKey("provider"))
-        assertEquals("high", (create["reasoning_effort"] as? JsonPrimitive)?.contentOrNull)
-        assertEquals(true, (create["fast"] as? JsonPrimitive)?.booleanOrNull)
+        assertEquals("high", (create["reasoning"] as? JsonPrimitive)?.contentOrNull)
+        assertEquals("priority", (create["service_tier"] as? JsonPrimitive)?.contentOrNull)
+        assertFalse(create.containsKey("reasoning"))
+        assertFalse(create.containsKey("service_tier"))
+        assertFalse(create.containsKey("reasoning_effort"))
+        assertFalse(create.containsKey("fast"))
     }
 
     @Test
@@ -3532,8 +3537,8 @@ class GatewayChatClientTest {
 
         val create = harness.awaitRpc("session.create")
         assertEquals(null, create["model"])
-        assertEquals("low", (create["reasoning_effort"] as? JsonPrimitive)?.contentOrNull)
-        assertEquals(true, (create["fast"] as? JsonPrimitive)?.booleanOrNull)
+        assertEquals("low", (create["reasoning"] as? JsonPrimitive)?.contentOrNull)
+        assertEquals("priority", (create["service_tier"] as? JsonPrimitive)?.contentOrNull)
     }
 
     @Test
@@ -3547,7 +3552,7 @@ class GatewayChatClientTest {
         harness.awaitRpc("prompt.submit")
 
         val create = harness.awaitRpc("session.create")
-        assertEquals(false, (create["fast"] as? JsonPrimitive)?.booleanOrNull)
+        assertEquals("normal", (create["service_tier"] as? JsonPrimitive)?.contentOrNull)
     }
 
     @Test
@@ -3563,6 +3568,8 @@ class GatewayChatClientTest {
         val create = harness.awaitRpc("session.create")
         assertFalse(create.containsKey("model"))
         assertFalse(create.containsKey("provider"))
+        assertFalse(create.containsKey("reasoning"))
+        assertFalse(create.containsKey("service_tier"))
         assertFalse(create.containsKey("reasoning_effort"))
         assertFalse(create.containsKey("fast"))
     }
@@ -3581,6 +3588,8 @@ class GatewayChatClientTest {
 
         val create = harness.awaitRpc("session.create")
         assertEquals(null, create["model"])
+        assertFalse(create.containsKey("reasoning"))
+        assertFalse(create.containsKey("service_tier"))
         assertFalse(create.containsKey("reasoning_effort"))
         assertFalse(create.containsKey("fast"))
     }
@@ -4636,9 +4645,11 @@ class GatewayChatClientTest {
             onPreflightFailure = { r.preflightFailures += it },
         )
         val submit = harness.awaitRpc("prompt.submit")
-        assertEquals(2, (submit["truncate_before_user_ordinal"] as? JsonPrimitive)?.intOrNull)
-        assertEquals(true, (submit["confirm_truncate"] as? JsonPrimitive)?.booleanOrNull)
+        // Hermes 1.0 canonical submit forbids truncate_* keys; they are stripped.
+        assertFalse(submit.containsKey("truncate_before_user_ordinal"))
+        assertFalse(submit.containsKey("confirm_truncate"))
         assertFalse(submit.containsKey("confirm_empty_truncate"))
+        assertTrue((submit["submission_id"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank().not())
     }
 
     @Test
@@ -4670,8 +4681,8 @@ class GatewayChatClientTest {
         )
 
         val submit = harness.awaitRpc("prompt.submit")
-        assertEquals(2, (submit["truncate_before_user_ordinal"] as? JsonPrimitive)?.intOrNull)
-        assertEquals(73L, (submit["truncate_before_row_id"] as? JsonPrimitive)?.longOrNull)
+        assertFalse(submit.containsKey("truncate_before_user_ordinal"))
+        assertFalse(submit.containsKey("truncate_before_row_id"))
         assertTrue(reboundLatch.await(5, TimeUnit.SECONDS))
         assertEquals(listOf(101L, null, null), rebound.get())
     }
@@ -4690,8 +4701,8 @@ class GatewayChatClientTest {
 
         val submit = harness.awaitRpc("prompt.submit")
         assertFalse(submit.containsKey("truncate_before_user_ordinal"))
-        assertEquals(73L, (submit["truncate_before_row_id"] as? JsonPrimitive)?.longOrNull)
-        assertEquals(true, (submit["confirm_truncate"] as? JsonPrimitive)?.booleanOrNull)
+        assertFalse(submit.containsKey("truncate_before_row_id"))
+        assertFalse(submit.containsKey("confirm_truncate"))
         assertFalse(submit.containsKey("confirm_empty_truncate"))
     }
 
@@ -4707,9 +4718,9 @@ class GatewayChatClientTest {
             onPreflightFailure = { r.preflightFailures += it },
         )
         val submit = harness.awaitRpc("prompt.submit")
-        assertEquals(0, (submit["truncate_before_user_ordinal"] as? JsonPrimitive)?.intOrNull)
-        assertEquals(true, (submit["confirm_truncate"] as? JsonPrimitive)?.booleanOrNull)
-        assertEquals(true, (submit["confirm_empty_truncate"] as? JsonPrimitive)?.booleanOrNull)
+        assertFalse(submit.containsKey("truncate_before_user_ordinal"))
+        assertFalse(submit.containsKey("confirm_truncate"))
+        assertFalse(submit.containsKey("confirm_empty_truncate"))
     }
 
     @Test
@@ -4724,8 +4735,8 @@ class GatewayChatClientTest {
             onPreflightFailure = { r.preflightFailures += it },
         )
         val submit = harness.awaitRpc("prompt.submit")
-        assertEquals(1, (submit["truncate_before_user_ordinal"] as? JsonPrimitive)?.intOrNull)
-        assertEquals(true, (submit["confirm_truncate"] as? JsonPrimitive)?.booleanOrNull)
+        assertFalse(submit.containsKey("truncate_before_user_ordinal"))
+        assertFalse(submit.containsKey("confirm_truncate"))
         assertFalse(submit.containsKey("confirm_empty_truncate"))
     }
 

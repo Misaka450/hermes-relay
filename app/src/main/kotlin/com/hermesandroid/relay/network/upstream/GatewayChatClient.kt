@@ -57,6 +57,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.util.Base64
+import java.util.UUID
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -124,8 +125,8 @@ class GatewayChatClient(
     /** Random source for ordinary reconnect full-jitter. */
     private val reconnectJitterUnit: () -> Double = { kotlin.random.Random.nextDouble() },
 ) : GatewayProfileEditorClient {
-    /** Existing upstream rich-chat vocabulary; do not invent a Relay-only source. */
-    private val sessionSource = "webui"
+    /** Hermes 1.0 canonical create accepts cli/tui/gui/acp/tool/oneshot; "webui" is rejected (4001). */
+    private val sessionSource = "gui"
     @Volatile
     private var profileDescribeSupported: Boolean? = null
     @Volatile
@@ -441,6 +442,10 @@ class GatewayChatClient(
     /** Profile namespace that owns [liveSessionId]; stored IDs are not globally unique. */
     @Volatile
     private var liveSessionProfile: String? = null
+
+    /** Hermes 1.0 generation fence from CanonicalSnapshot/prompts; sent on interrupt/steer/redirect when known. */
+    @Volatile
+    private var executionGeneration: Int? = null
 
     /**
      * Supplies the profile to bind each `session.create` / `session.resume` to —
@@ -793,19 +798,18 @@ class GatewayChatClient(
                 val submittedText = (attachmentRefs + text)
                     .filter(String::isNotBlank)
                     .joinToString("\n\n")
+                // Hermes 1.0 CanonicalSubmitParams has no truncate_* keys (unknown key = 4001)
+                // and requires a nonempty submission_id/input_id. Edit-and-regenerate
+                // truncate is therefore dropped on this route (known regression, logged).
+                if (truncateBeforeUserOrdinal != null || truncateBeforeRowId != null) {
+                    Log.w(TAG, "prompt.submit truncate keys stripped for Hermes 1.0 canonical contract (ordinal=$truncateBeforeUserOrdinal rowId=$truncateBeforeRowId)")
+                }
                 val submitted = rpc(
                     "prompt.submit",
                     buildJsonObject {
                         put("session_id", liveSessionId ?: error("no live session"))
                         put("text", submittedText)
-                        if (truncateBeforeUserOrdinal != null || truncateBeforeRowId != null) {
-                            put("confirm_truncate", true)
-                        }
-                        truncateBeforeUserOrdinal?.let { ordinal ->
-                            put("truncate_before_user_ordinal", ordinal)
-                            if (ordinal == 0) put("confirm_empty_truncate", true)
-                        }
-                        truncateBeforeRowId?.let { put("truncate_before_row_id", it) }
+                        put("submission_id", UUID.randomUUID().toString())
                         if (queuedFollowUp) put("queued", true)
                     },
                     // Long-running RPC, not a generic 15s ack — see the
@@ -1157,8 +1161,6 @@ class GatewayChatClient(
                         put("session_id", storedChildId)
                         put("cols", DEFAULT_COLS)
                         put("source", sessionSource)
-                        put("lazy", true)
-                        put("close_on_disconnect", true)
                         requestedProfile?.let { put("profile", it) }
                     },
                 ).getOrElse { error ->
@@ -1350,14 +1352,13 @@ class GatewayChatClient(
                 val created = rpc(
                     "session.create",
                     buildJsonObject {
-                        put("cols", DEFAULT_COLS)
                         put("source", sessionSource)
                         requestedProfile?.let { put("profile", it) }
                         currentSessionModel()?.let { options ->
                             options.reasoningEffort
                                 ?.takeIf(String::isNotBlank)
-                                ?.let { put("reasoning_effort", it) }
-                            options.fast?.let { put("fast", it) }
+                                ?.let { put("reasoning", it) }
+                            options.fast?.let { put("service_tier", if (it) "priority" else "normal") }
                         }
                     },
                 ).getOrElse { error ->
@@ -1643,6 +1644,7 @@ class GatewayChatClient(
         val params = buildJsonObject {
             put("session_id", sid)
             put("text", text)
+            executionGeneration?.let { put("execution_generation", it) }
         }
         val redirect = rpc("session.redirect", params)
         val result = if (redirect.isLegacyRedirectUnsupported()) {
@@ -1741,8 +1743,8 @@ class GatewayChatClient(
         cancel: Boolean = false,
     ): Result<GatewayAskResponse> {
         if (!ask.serverRequest) return when (ask.kind) {
-            GatewayAsk.Kind.CLARIFY -> ask.requestId?.let { respondClarify(it, if (cancel) "This supervised client cannot answer interactive requests." else value, questionId) }
-            GatewayAsk.Kind.APPROVAL -> respondApproval(value)
+            GatewayAsk.Kind.CLARIFY -> ask.requestId?.let { respondClarify(it, if (cancel) "This supervised client cannot answer interactive requests." else value, questionId, ask = ask) }
+            GatewayAsk.Kind.APPROVAL -> respondApproval(value, ask = ask)
             GatewayAsk.Kind.SUDO -> ask.requestId?.let { respondSudo(it, value) }
             GatewayAsk.Kind.SECRET -> ask.requestId?.let { respondSecret(it, value) }
         } ?: Result.failure(GatewayRpcException("ask has no request id"))
@@ -1925,6 +1927,7 @@ class GatewayChatClient(
         requestId: String,
         answer: String,
         questionId: String? = null,
+        ask: GatewayAsk? = null,
     ): Result<GatewayAskResponse> {
         val respondingTurn = activeTurn
         if (questionId != null) {
@@ -2002,20 +2005,34 @@ class GatewayChatClient(
      * session, not a request id. [choice] is "approve" or "deny"; [all]
      * resolves every pending approval on the session at once.
      */
-    suspend fun respondApproval(choice: String, all: Boolean = false): Result<GatewayAskResponse> {
+    suspend fun respondApproval(choice: String, all: Boolean = false, ask: GatewayAsk? = null): Result<GatewayAskResponse> {
         val respondingTurn = activeTurn
         val sid = liveSessionId
             ?: return Result.failure(GatewayRpcException("no live session"))
-        return rpc(
-            "approval.respond",
+        // Hermes 1.0 canonical prompts require the generation-fenced exact
+        // param set; the legacy shape is refused there. Legacy asks (no
+        // prompt identity) keep the pre-1.0 shape untouched.
+        val promptId = ask?.promptId?.takeIf { it.isNotBlank() }
+        val generation = ask?.executionGeneration
+        val params = if (promptId != null && generation != null) {
+            buildJsonObject {
+                put("session_id", sid)
+                put("execution_generation", generation)
+                put("prompt_id", promptId)
+                put("choice", choice)
+            }
+        } else {
             buildJsonObject {
                 put("session_id", sid)
                 put("choice", choice)
                 put("all", all)
-            },
-        ).map {
+            }
+        }
+        return rpc("approval.respond", params).map {
             it.gatewayAskResponse().also {
-                respondingTurn?.acknowledgeInteraction(GatewayAskExpiry(GatewayAsk.Kind.APPROVAL, null))
+                respondingTurn?.acknowledgeInteraction(
+                    GatewayAskExpiry(GatewayAsk.Kind.APPROVAL, promptId ?: ask?.requestId),
+                )
             }
         }
     }
@@ -2186,7 +2203,6 @@ class GatewayChatClient(
             val created = rpc(
                 "session.create",
                 buildJsonObject {
-                    put("cols", DEFAULT_COLS)
                     put("source", sessionSource)
                     put("profile", profile)
                     put("title", BOT_CHAT_TITLE)
@@ -3509,6 +3525,12 @@ class GatewayChatClient(
     private fun applySessionResultInfo(result: JsonObject) {
         _serverProject.value = null
         _serverTools.value = null
+        // Hermes 1.0 CanonicalSnapshot carries execution_generation at top level
+        // and per pending prompt; capture it for generation-fenced controls.
+        (result["execution_generation"] as? JsonPrimitive)?.intOrNull?.let { executionGeneration = it }
+        (result["prompts"] as? JsonArray)?.forEach { el ->
+            ((el as? JsonObject)?.get("execution_generation") as? JsonPrimitive)?.intOrNull?.let { executionGeneration = it }
+        }
         (result["info"] as? JsonObject)?.let { applySessionInfo(it) }
     }
 
@@ -3679,7 +3701,6 @@ class GatewayChatClient(
         val created = rpc(
             "session.create",
             buildJsonObject {
-                put("cols", DEFAULT_COLS)
                 put("source", sessionSource)
                 if (!newSessionTitle.isNullOrBlank()) put("title", newSessionTitle)
                 requestedProfile?.let { put("profile", it) }
@@ -3687,8 +3708,8 @@ class GatewayChatClient(
                 // and provider always pass through confirmation-aware config.set
                 // before they become active.
                 currentSessionModel()?.let { sm ->
-                    sm.reasoningEffort?.takeIf { it.isNotBlank() }?.let { put("reasoning_effort", it) }
-                    sm.fast?.let { put("fast", it) }
+                    sm.reasoningEffort?.takeIf { it.isNotBlank() }?.let { put("reasoning", it) }
+                    sm.fast?.let { put("service_tier", if (it) "priority" else "normal") }
                 }
             },
         ).getOrElse { e ->
@@ -5165,7 +5186,10 @@ class GatewayChatClient(
             scope.launch {
                 // Best-effort: unblocks the server (also releases blocked
                 // interactive asks). Failure is fine — socket may be gone.
-                rpc("session.interrupt", buildJsonObject { put("session_id", sid) })
+                rpc("session.interrupt", buildJsonObject {
+                    put("session_id", sid)
+                    executionGeneration?.let { put("execution_generation", it) }
+                })
             }
         }
     }

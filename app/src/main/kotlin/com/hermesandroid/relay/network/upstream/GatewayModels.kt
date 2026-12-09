@@ -237,6 +237,16 @@ data class GatewayAsk(
     val questions: List<GatewayClarifyQuestion> = emptyList(),
     val answers: Map<String, String> = emptyMap(),
     val serverRequest: Boolean = false,
+    /**
+     * Hermes 1.0 canonical prompt identity (`prompt_id`) from the event
+     * channel or a CanonicalSnapshot `prompts[]` entry. When present together
+     * with [executionGeneration], responses must use the canonical
+     * generation-fenced params (`session_id` + `execution_generation` +
+     * `prompt_id` + `choice`/`answer`); the legacy shapes are refused.
+     */
+    val promptId: String? = null,
+    /** Execution generation fence paired with [promptId]; null on legacy asks. */
+    val executionGeneration: Int? = null,
 ) {
     enum class Kind { CLARIFY, APPROVAL, SUDO, SECRET }
     val clarifyComplete: Boolean get() = questions.isNotEmpty() && questions.all { it.qid in answers }
