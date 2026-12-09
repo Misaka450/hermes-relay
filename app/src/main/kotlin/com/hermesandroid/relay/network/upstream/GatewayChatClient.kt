@@ -2953,17 +2953,94 @@ class GatewayChatClient(
     }
 
     /**
-     * Switch the active model via `config.set {key:"model", value}` — the same
-     * `_apply_model_switch` path the desktop/CLI `/model` picker uses. [value]
-     * is the upstream model-switch flag string: `<model> [--provider <slug>]
-     * [--global]`. Session-scoped when a session is live, else the global
-     * default. Returns `{value, warning}`. This avoids the `/model` SLASH path,
-     * which falls through to `command.dispatch` and reports a spurious
-     * "not a quick/plugin/skill command" failure even when the switch applied.
+     * Switch the active model. [value] is the upstream model-switch flag
+     * string: `<model> [--provider <slug>] [--global]`.
+     *
+     * Hermes 1.0 authority connections REFUSE `config.set {key:"model"}`
+     * (`use_session_mutation_model`): a pick is the revision-fenced
+     * `session.mutate {operation:"model"}`. This client reads a fresh CAS
+     * (`revision` + `execution_generation`) from `session.resume` — the
+     * TUI's `mutateCanonical` pattern — then sends the receipted mutation
+     * with a fresh `request_id`. A guarded target returns
+     * `{status:"confirmation_required", confirm:<token>, ...}` (no receipt
+     * written); the caller re-sends once with [confirmToken] echoed in
+     * `payload.confirm`. The token binds target/current/revision/guards
+     * server-side, so a stale echo just yields a fresh refusal — never a
+     * silent apply. Legacy (non-authority) gateways keep the original
+     * `config.set` path.
      */
     suspend fun setModel(
         value: String,
         confirmSelection: Boolean = false,
+        confirmToken: String? = null,
+    ): Result<JsonObject> {
+        val sid = liveSessionId
+        val stored = storedSessionId
+        if (sid == null || stored == null || !sessionAuthorityConnection) {
+            return setModelLegacyConfig(value, confirmSelection)
+        }
+        val cas = readSessionCasFence(stored)
+            ?: return setModelLegacyConfig(value, confirmSelection)
+        val flagged = parseModelSwitchFlag(value)
+        val payload = buildJsonObject {
+            put("model", flagged.model)
+            flagged.provider?.let { put("provider", it) }
+            confirmToken?.takeIf(String::isNotBlank)?.let { put("confirm", it) }
+        }
+        val params = buildJsonObject {
+            put("session_id", sid)
+            put("request_id", UUID.randomUUID().toString())
+            put("expected_revision", cas.revision)
+            put("operation", "model")
+            put("expected_generation", cas.executionGeneration)
+            put("payload", payload)
+        }
+        val result = rpc("session.mutate", params)
+        val error = result.exceptionOrNull()
+        if (
+            error is GatewayRpcException &&
+            (error.code == JSONRPC_METHOD_NOT_FOUND ||
+                error.message?.contains("not_found", ignoreCase = true) == true)
+        ) {
+            // An older authority build without the model operation: fall
+            // back to the pre-1.0 write rather than stranding the pick.
+            return setModelLegacyConfig(value, confirmSelection)
+        }
+        return result
+    }
+
+    private data class SessionCasFence(val revision: Int, val executionGeneration: Int)
+
+    /**
+     * Fresh revision/generation fence for `session.mutate`, read off a
+     * bounded `session.resume`. Returns null when the resume omits either
+     * counter (legacy gateway) so the caller can fall back to `config.set`.
+     * The resume result's embedded info is applied too, so a model pick
+     * never strands stale identity state.
+     */
+    private suspend fun readSessionCasFence(storedId: String): SessionCasFence? {
+        val result = rpc(
+            "session.resume",
+            buildJsonObject {
+                put("session_id", storedId)
+                put("cols", DEFAULT_COLS)
+                put("source", sessionSource)
+                put("omit_messages", true)
+                currentSessionProfile()?.let { put("profile", it) }
+            },
+        ).getOrNull() ?: return null
+        val revision = (result["revision"] as? JsonPrimitive)?.intOrNull ?: return null
+        val generation = (result["execution_generation"] as? JsonPrimitive)?.intOrNull
+            ?: return null
+        executionGeneration = generation
+        (result["info"] as? JsonObject)?.let { applySessionInfo(it) }
+        return SessionCasFence(revision, generation)
+    }
+
+    /** Pre-1.0 model switch via `config.set {key:"model", value}`. */
+    private suspend fun setModelLegacyConfig(
+        value: String,
+        confirmSelection: Boolean,
     ): Result<JsonObject> =
         rpc(
             "config.set",
@@ -5499,6 +5576,30 @@ private val AUTHORITATIVE_PROMPT_SUBMIT_REJECTIONS = setOf(
 private const val MAX_RECOVERED_CORRECTIONS = 32
 private const val MAX_RECOVERED_CORRECTION_CHARS = 32_768
 private const val PET_THUMB_DATA_PREFIX = "data:image/png;base64,"
+
+/**
+ * Parsed form of the upstream model-switch flag string
+ * `<model> [--provider <slug>] [--global]`: first token is the model (or the
+ * `reset` sentinel), `--provider <slug>` binds the provider, every other
+ * flag (e.g. `--global`) is dropped because Hermes 1.0 `session.mutate`
+ * model picks are always session-scoped.
+ */
+internal data class ParsedModelSwitch(val model: String, val provider: String?)
+
+internal fun parseModelSwitchFlag(value: String): ParsedModelSwitch {
+    val tokens = value.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val model = tokens.firstOrNull() ?: return ParsedModelSwitch("", null)
+    if (model.equals("reset", ignoreCase = true)) {
+        return ParsedModelSwitch(model, null)
+    }
+    val providerIndex = tokens.indexOf("--provider")
+    val provider = if (providerIndex >= 0) {
+        tokens.getOrNull(providerIndex + 1)?.takeIf { !it.startsWith("--") }
+    } else {
+        null
+    }
+    return ParsedModelSwitch(model = model, provider = provider)
+}
 
 internal fun decodedBase64Size(value: String): Long {
     val compactLength = value.count { !it.isWhitespace() }

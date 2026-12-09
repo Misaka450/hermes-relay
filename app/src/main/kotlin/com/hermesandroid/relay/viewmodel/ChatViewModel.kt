@@ -91,6 +91,7 @@ import com.hermesandroid.relay.network.upstream.isDashboardSignInRequiredFailure
 import com.hermesandroid.relay.network.upstream.isDashboardManagedFilesUnsupported
 import com.hermesandroid.relay.network.upstream.GatewayEventMapper
 import com.hermesandroid.relay.network.upstream.GatewayInboundTurnRegistration
+import com.hermesandroid.relay.network.upstream.GatewayModelIdentity
 import com.hermesandroid.relay.network.upstream.GatewayModelProvider
 import com.hermesandroid.relay.network.upstream.GatewayModelCapabilities
 import com.hermesandroid.relay.network.upstream.GatewayModelOptions
@@ -259,6 +260,15 @@ data class ModelSelectionConfirmation(
     val sessionId: String?,
     val previousModel: String?,
     val previousProvider: String?,
+    /**
+     * Hermes 1.0 `session.mutate` guard token (`result["confirm"]`). The
+     * server binds it to target/current/revision/guards, so echoing it back
+     * in `payload.confirm` applies exactly the refused pick; a stale token
+     * just yields a fresh refusal. Null on legacy `config.set` gateways,
+     * which use `confirm_expensive_model` instead (see
+     * [GatewayChatClient.setModel]).
+     */
+    val confirmToken: String? = null,
 )
 
 /**
@@ -290,6 +300,16 @@ internal fun scopedChatFailure(
     failure: ChatFailureNotice?,
     currentSessionId: String?,
 ): ChatFailureNotice? = failure?.takeIf { it.sessionId == currentSessionId }
+
+/**
+ * True when [failure] is a conversation-history load failure
+ * (`turnId = "history-<sessionId>"`, published by
+ * `ChatViewModel.publishHistoryLoadFailure`) rather than a failed chat
+ * turn. Such failures retry by re-opening the conversation — re-sending
+ * the last chat message would be wrong (#809).
+ */
+internal fun isHistoryLoadFailureNotice(failure: ChatFailureNotice): Boolean =
+    failure.turnId.startsWith("history-")
 
 internal fun recordChatFailureDiagnostic(
     failure: ChatFailureNotice,
@@ -1804,20 +1824,37 @@ class ChatViewModel : ViewModel() {
                             sessionId = requestSessionId,
                             previousModel = previousModel,
                             previousProvider = previousProvider,
+                            confirmToken = result.stringValue("confirm"),
                         )
                         refreshActiveAgentName()
                         return@fold
                     }
-                    _gatewayCurrentModel.value = result.stringValue("value") ?: requestValue
-                    _gatewayCurrentProvider.value = providerOverride.orEmpty()
+                    // Hermes 1.0 session.mutate commits report `model` +
+                    // `provider` at the top level; legacy config.set reports
+                    // `value`. Either way the RECEIPT is the identity the
+                    // user just picked — never the raw flag string alone,
+                    // and never a fresh model.options snapshot (#849: the
+                    // options catalog can lag the commit and would paint
+                    // the previous/global model over the pick).
+                    val committed = committedModelIdentity(
+                        result = result,
+                        fallbackModel = modelOverride ?: requestValue,
+                        fallbackProvider = providerOverride,
+                    )
+                    _gatewayCurrentModel.value = committed.model
+                    _gatewayCurrentProvider.value = committed.provider
                     result.stringValue("warning")
                         ?.takeIf(String::isNotBlank)
                         ?.let(_transientNotice::tryEmit)
                     if (!isDeferredConfigResult(result)) {
+                        // Providers only: this session's committed identity
+                        // above already won, and a lagging options snapshot
+                        // must not overwrite it (#849). useModelIdentity
+                        // semantics mirror modelOptionsIdentityToPublish.
                         gateway.modelOptions().onSuccess {
-                            _modelProviders.value = it.providers
-                            _gatewayCurrentModel.value = it.currentModel
-                            _gatewayCurrentProvider.value = it.currentProvider
+                            if (selectionRevision == modelSelectionRevision.get()) {
+                                _modelProviders.value = it.providers
+                            }
                         }
                     }
                 },
@@ -1862,7 +1899,11 @@ class ChatViewModel : ViewModel() {
         transitionReasoningEffortIdentity()
         refreshActiveAgentName()
         viewModelScope.launch {
-            gateway.setModel(pending.requestValue, confirmSelection = true).fold(
+            gateway.setModel(
+                pending.requestValue,
+                confirmSelection = true,
+                confirmToken = pending.confirmToken,
+            ).fold(
                 onSuccess = { result ->
                     if (selectionRevision != modelSelectionRevision.get()) return@fold
                     if (result.booleanValue("confirm_required") == true) {
@@ -1876,18 +1917,26 @@ class ChatViewModel : ViewModel() {
                         refreshActiveAgentName()
                         return@fold
                     }
-                    _gatewayCurrentModel.value = result.stringValue("value")
-                        ?: pending.modelOverride
-                        ?: pending.requestValue
-                    _gatewayCurrentProvider.value = pending.provider.orEmpty()
+                    // Same receipt-first identity as the unconfirmed pick:
+                    // mutate commits carry model/provider, legacy carries
+                    // value; a lagging options snapshot never wins (#849).
+                    val committed = committedModelIdentity(
+                        result = result,
+                        fallbackModel = pending.modelOverride ?: pending.requestValue,
+                        fallbackProvider = pending.provider,
+                    )
+                    _gatewayCurrentModel.value = committed.model
+                    _gatewayCurrentProvider.value = committed.provider
                     result.stringValue("warning")
                         ?.takeIf(String::isNotBlank)
                         ?.let(_transientNotice::tryEmit)
                     if (!isDeferredConfigResult(result)) {
+                        // Providers only — the committed identity above is
+                        // authoritative for this session (#849).
                         gateway.modelOptions().onSuccess {
-                            _modelProviders.value = it.providers
-                            _gatewayCurrentModel.value = it.currentModel
-                            _gatewayCurrentProvider.value = it.currentProvider
+                            if (selectionRevision == modelSelectionRevision.get()) {
+                                _modelProviders.value = it.providers
+                            }
                         }
                     }
                 },
@@ -4598,7 +4647,10 @@ class ChatViewModel : ViewModel() {
             turnId = "history-$sessionId",
             rawError = rawError,
             route = ChatFailureRoute.GATEWAY,
-            recoverable = false,
+            // Recoverable: a history load is just a read — retrying it
+            // (re-opening the conversation) is the correct recovery, not
+            // re-sending a chat message (#809).
+            recoverable = true,
         )
         DiagnosticsLog.record(
             category = DiagnosticCategory.Session,
@@ -11294,6 +11346,24 @@ class ChatViewModel : ViewModel() {
         sendMessage(lastMsg)
     }
 
+    /** Delegates to [isHistoryLoadFailureNotice]; see there. */
+    internal fun isHistoryLoadFailure(failure: ChatFailureNotice): Boolean =
+        isHistoryLoadFailureNotice(failure)
+
+    /**
+     * Retry a conversation-history load by re-running the exact open path
+     * that failed ([switchSession] reloads the transcript and clears the
+     * matching history failure on success). No-op for non-history
+     * failures and when the failed session is no longer known.
+     */
+    fun retryHistoryLoad() {
+        val failure = _chatFailure.value ?: return
+        if (!isHistoryLoadFailure(failure)) return
+        val sessionId = failure.sessionId?.takeIf(String::isNotBlank) ?: return
+        dismissChatFailure()
+        switchSession(sessionId)
+    }
+
     // --- Inbound media handling ------------------------------------------------
 
     /**
@@ -12274,6 +12344,29 @@ private const val MAX_SKILL_ORIGIN_CHARS = 32
 internal fun isDeferredConfigResult(result: JsonObject): Boolean =
     (result["deferred"] as? JsonPrimitive)?.contentOrNull
         ?.trim()?.lowercase() in setOf("true", "1", "yes")
+
+/**
+ * The model identity a committed model pick may publish (#849). Hermes 1.0
+ * `session.mutate` receipts carry top-level `model`/`provider`; legacy
+ * `config.set` carries `value` (model only). Anything else falls back to
+ * the caller's picked override, never to a follow-up `model.options`
+ * snapshot — that catalog can lag the commit and would paint the previous
+ * (or global-default) model over the pick the user just made.
+ */
+internal fun committedModelIdentity(
+    result: JsonObject,
+    fallbackModel: String?,
+    fallbackProvider: String?,
+): GatewayModelIdentity {
+    val model = result.stringValue("model")
+        ?: result.stringValue("value")?.substringBefore(' ')
+        ?: fallbackModel?.takeIf(String::isNotBlank)
+        ?: ""
+    val provider = result.stringValue("provider")
+        ?: fallbackProvider?.takeIf(String::isNotBlank)
+        ?: ""
+    return GatewayModelIdentity(model = model, provider = provider)
+}
 
 /** Dashboard `/api/config` response -> the same personality catalog as API mode. */
 internal fun parseDashboardPersonalityConfig(

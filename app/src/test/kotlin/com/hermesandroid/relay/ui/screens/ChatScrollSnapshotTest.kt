@@ -448,6 +448,56 @@ class ChatScrollSnapshotTest {
     }
 
     @Test
+    fun `streaming growth never follows while the reader is away`() {
+        // Live execution gate: away or mid-drag suppresses every automatic
+        // follow execution (delta ramp, large-jump snap, late correction).
+        assertEquals(
+            false,
+            shouldExecuteBottomFollow(userScrolledAway = true, userDragging = false),
+        )
+        assertEquals(
+            false,
+            shouldExecuteBottomFollow(userScrolledAway = false, userDragging = true),
+        )
+        assertEquals(
+            false,
+            shouldExecuteBottomFollow(userScrolledAway = true, userDragging = true),
+        )
+        assertEquals(
+            true,
+            shouldExecuteBottomFollow(userScrolledAway = false, userDragging = false),
+        )
+
+        // A transient at-bottom layout slop must not re-arm follow mid-drag;
+        // the drag Stop handler owns the resting-position decision.
+        assertEquals(
+            false,
+            shouldRearmBottomFollowAfterLayout(isAtBottom = true, userDragging = true),
+        )
+        assertEquals(
+            true,
+            shouldRearmBottomFollowAfterLayout(isAtBottom = true, userDragging = false),
+        )
+        assertEquals(
+            false,
+            shouldRearmBottomFollowAfterLayout(isAtBottom = false, userDragging = false),
+        )
+
+        // Snapshot capture gate (follow flags false while away/dragging): even
+        // a >viewport streamed delta computes to zero follow.
+        val previous = viewportSnapshot(tailSizePx = 400, visibleBottomDistancePx = 0)
+        val streamedWhileAway = previous.copy(
+            tailSizePx = 2_000,
+            viewportHeightPx = 680,
+            visibleBottomDistancePx = 1_200,
+            followTailGrowth = false,
+            followViewportResize = false,
+        )
+        assertEquals(0, ownedBottomFollowScroll(previous, streamedWhileAway))
+        assertEquals(0, requiredBottomFollowScroll(previous, streamedWhileAway))
+    }
+
+    @Test
     fun `user movement cancels follow until explicitly rearmed`() {
         val movedAway = reduceUserScrolledAway(
             current = false,

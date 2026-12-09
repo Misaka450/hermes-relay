@@ -23,6 +23,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,10 +51,23 @@ fun ThinkingBlock(
     accessibilityLabel: String = stringResource(R.string.thinking_thinking_short),
     /** Stable key when this interactive block participates in Chat pet terrain. */
     petObstacleKey: String? = null,
+    /**
+     * Stable identity for this block, used as the rememberSaveable input so a
+     * user-manually-expanded block keeps its state when its LazyColumn row is
+     * recycled (#832). Null falls back to plain remember (previous behavior).
+     */
+    stateKey: String? = null,
 ) {
     if (thinkingContent.isBlank()) return
-    var expanded by remember { mutableStateOf(isStreaming) }
-    var userToggled by remember { mutableStateOf(false) }
+    // rememberSaveable with the stable stateKey as an input (not a custom
+    // saveable key, which bypasses positional scoping — see ToolProgressCard).
+    // Null falls back to plain remember so VoiceModeOverlay is unchanged.
+    // userToggled must be saveable too: after a config-change restore, a
+    // restored expanded=true must not be clobbered by LaunchedEffect below.
+    var expanded by if (stateKey != null) rememberSaveable(stateKey) { mutableStateOf(isStreaming) }
+        else remember { mutableStateOf(isStreaming) }
+    var userToggled by if (stateKey != null) rememberSaveable(stateKey + ":userToggled") { mutableStateOf(false) }
+        else remember { mutableStateOf(false) }
     LaunchedEffect(isStreaming) {
         if (!userToggled) expanded = isStreaming
     }

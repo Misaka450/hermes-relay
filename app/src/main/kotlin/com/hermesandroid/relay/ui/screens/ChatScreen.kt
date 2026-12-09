@@ -563,6 +563,31 @@ internal fun reduceUserScrolledAway(
     ChatFollowEvent.AppResumed -> current
 }
 
+/**
+ * A layout frame that momentarily reads as the bottom edge may only re-arm
+ * follow once the finger has lifted. While a drag is in flight the user may
+ * be passing through (or being carried by streaming growth back over) the
+ * bottom edge on their way up; treating that transient as ReturnedToBottom
+ * would clear a just-suppressed reader and let the next streamed delta yank
+ * them back down. Release exactly at the bottom is still re-armed by the
+ * drag-end handler, which classifies the resting position.
+ */
+internal fun shouldRearmBottomFollowAfterLayout(
+    isAtBottom: Boolean,
+    userDragging: Boolean,
+): Boolean = isAtBottom && !userDragging
+
+/**
+ * Final live gate for every automatic bottom-follow execution. The snapshot
+ * fields behind ownedBottomFollowScroll/shouldCorrect... were captured when
+ * the frame was measured; a drag that starts (or a reader who has already
+ * moved away) after that capture must still win over the queued scroll.
+ */
+internal fun shouldExecuteBottomFollow(
+    userScrolledAway: Boolean,
+    userDragging: Boolean,
+): Boolean = !userScrolledAway && !userDragging
+
 internal fun shouldFollowImeAfterInsetChange(
     wasFollowing: Boolean,
     previousImeBottomPx: Int,
@@ -1984,15 +2009,26 @@ fun ChatScreen(
     // edge can race the programmatic flag and falsely disable auto-follow for
     // the rest of the turn. LazyListState's interaction source emits only real
     // drag gestures, so it cleanly separates user intent from app scrolling.
-    // Pause follow at drag start so a new token cannot fight the finger, but do
-    // not classify the user as reading history until the gesture actually ends
-    // above the bottom. A tiny/cancelled touch must not poison the next turn.
+    // Pause follow at drag start so a new token cannot fight the finger, and
+    // classify the gesture as away immediately: DragInteraction.Start fires
+    // for a drag in either direction, but the snapshot collector gates on
+    // !userScrolledAway captured per frame — leaving away=false until Stop
+    // let any path that only re-checks away (not dragging) keep following,
+    // and a transient at-bottom layout mid-drag could re-arm follow via the
+    // isAtBottom effect below before Stop ever classified the gesture. The
+    // Stop handler still re-arms when the gesture releases at the bottom, and
+    // UserSend/JumpToLatest remain the other explicit re-arms, so a tiny or
+    // cancelled touch that ends at the bottom is not poisoned.
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { interaction ->
             when (interaction) {
                 is DragInteraction.Start -> {
                     isUserDragging = true
                     followImeResize = false
+                    userScrolledAway = reduceUserScrolledAway(
+                        current = userScrolledAway,
+                        event = ChatFollowEvent.UserMovedAway,
+                    )
                 }
                 is DragInteraction.Stop, is DragInteraction.Cancel -> {
                     isUserDragging = false
@@ -2037,10 +2073,15 @@ fun ChatScreen(
             voiceDockAnchorTransitionActive = false
         }
     }
-    // Reaching the bottom by any means (user, follow-pin, content shrank)
-    // always re-arms auto-follow.
-    LaunchedEffect(isAtBottom) {
-        if (isAtBottom) {
+    // Reaching the bottom (user release, follow-pin, content shrank) always
+    // re-arms auto-follow — but never mid-drag. Streaming growth can carry
+    // the viewport back over the 140px bottom slop for a frame while the
+    // finger is still moving up; re-arming then re-opens every follow gate
+    // and the next delta yanks the reader back down. A release that truly
+    // ends at the bottom is re-armed by the drag Stop/Cancel handler above,
+    // which classifies the resting position.
+    LaunchedEffect(isAtBottom, isUserDragging) {
+        if (shouldRearmBottomFollowAfterLayout(isAtBottom, isUserDragging)) {
             userScrolledAway = reduceUserScrolledAway(
                 current = userScrolledAway,
                 event = ChatFollowEvent.ReturnedToBottom,
@@ -2356,7 +2397,12 @@ fun ChatScreen(
                     viewportFollowAllowed = current.followViewportResize,
                 )
                 previousLayout = current
-                if (scrollPx > 0) {
+                // scrollPx/correctLateLayout were gated when this frame was
+                // measured; re-check live intent at execution so a drag (or a
+                // moved-away reader) that began after the capture still wins
+                // over the queued follow, including the large-jump snap below
+                // which has no inner re-check.
+                if (shouldExecuteBottomFollow(userScrolledAway, isUserDragging) && scrollPx > 0) {
                     val viewportHeight = current.viewportHeightPx.coerceAtLeast(1)
                     try {
                         if (scrollPx > viewportHeight) {
@@ -2398,7 +2444,10 @@ fun ChatScreen(
                         // rather than kill the long-lived follow owner.
                         if (!currentCoroutineContext().isActive) throw cancelled
                     }
-                } else if (correctLateLayout) {
+                } else if (
+                    correctLateLayout &&
+                    shouldExecuteBottomFollow(userScrolledAway, isUserDragging)
+                ) {
                     val lastIndex = listState.layoutInfo.totalItemsCount - 1
                     if (lastIndex >= 0) {
                         programmaticBottomScroll = true
@@ -4597,7 +4646,14 @@ fun ChatScreen(
                     onDetails = { showChatFailureDetails = true },
                     onRetry = {
                         if (!supervised || supervisedPolicy.capabilities.retryResponse) {
-                            chatViewModel.retryLastMessage()
+                            // History-load failures (#809) retry by
+                            // re-opening the conversation; only failed
+                            // turns re-send the last message.
+                            if (chatViewModel.isHistoryLoadFailure(failure)) {
+                                chatViewModel.retryHistoryLoad()
+                            } else {
+                                chatViewModel.retryLastMessage()
+                            }
                         }
                     },
                     onDismiss = chatViewModel::dismissChatFailure,

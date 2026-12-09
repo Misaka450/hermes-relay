@@ -32,6 +32,16 @@ class ChatFailureStateTest {
     }
 
     @Test
+    fun `history load failure is distinguishable from a failed turn`() {
+        // #809: publishHistoryLoadFailure stamps turnId "history-<id>" and
+        // must stay recoverable so the panel can offer a retry that
+        // re-opens the conversation instead of re-sending a message.
+        val historyFailure = failure.copy(turnId = "history-session-a", recoverable = true)
+        assertTrue(isHistoryLoadFailureNotice(historyFailure))
+        assertFalse(isHistoryLoadFailureNotice(failure))
+    }
+
+    @Test
     fun `structured failure records reviewable redacted route identity`() {
         DiagnosticsLog.clear()
         recordChatFailureDiagnostic(

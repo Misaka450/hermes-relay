@@ -393,6 +393,7 @@ fun MessageBubble(
                 thinkingContent = message.thinkingContent,
                 isStreaming = message.isThinkingStreaming,
                 timestamp = message.timestamp,
+                stateKey = "chat-thinking:${message.uiKey}",
                 petObstacleKey = "chat-thinking:${message.uiKey}",
                 modifier = Modifier
                     .widthIn(max = maxBubbleWidth)
@@ -409,6 +410,7 @@ fun MessageBubble(
                         stringResource(R.string.bubble_advisor_unavailable)
                     },
                     isStreaming = false,
+                    stateKey = "chat-thinking:${message.uiKey}:advisor:${reference.index}",
                     petObstacleKey = "chat-thinking:${message.uiKey}:advisor:${reference.index}",
                     headerText = buildString {
                         append(stringResource(R.string.bubble_advisor_prefix))
