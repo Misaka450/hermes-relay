@@ -669,6 +669,24 @@ class GatewayEventMapper(
         }
 
         /**
+         * Hermes 1.0 `approval.cancelled` carries `request_ids` (prompt ids)
+         * and a `reason`: retire exactly those pending approvals silently —
+         * a system cancellation is never a user denial. Without ids, fall
+         * back to one session-scoped expiry when `cancelled_count > 0`.
+         */
+        fun approvalCancelledExpiries(payload: JsonObject?): List<GatewayAskExpiry> {
+            val ids = (payload?.get("request_ids") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { id -> id.isNotBlank() } }
+                ?.distinct()
+                .orEmpty()
+            if (ids.isNotEmpty()) {
+                return ids.map { GatewayAskExpiry(GatewayAsk.Kind.APPROVAL, it) }
+            }
+            val count = payload?.int("cancelled_count") ?: 0
+            return if (count > 0) listOf(GatewayAskExpiry(GatewayAsk.Kind.APPROVAL, null)) else emptyList()
+        }
+
+        /**
          * Hermes 2026-07-15 emits these operational wait lines through the
          * legacy `thinking.delta` display callback. Match the deliberately
          * narrow canonical prefixes so genuine legacy model thinking still
