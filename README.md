@@ -53,7 +53,14 @@
 >   (`session.create` / `session.resume` / `prompt.submit` canonical params,
 >   generation-fenced approval/clarify responses, streaming event handling),
 >   including never sending the first-message auto-title on `session.create`
->   (Hermes 1.0 treats `title` as a resume-by-title key).
+>   (Hermes 1.0 treats `title` as a resume-by-title key; on a title collision
+>   the create fails with `not_found` instead of starting a new chat — fork
+>   fix v62, `93029bb8`). The legacy lazy-readiness barrier is also skipped
+>   on Hermes 1.0 authority connections (`gateway.ready` advertises
+>   `session_authority=true`): 1.0 builds the agent inside the first turn and
+>   never publishes a pre-submit `session.info` ready edge, so waiting for one
+>   deadlocked the first message on "preparing session…" until timeout —
+>   fork fix v63, `9ff3a5c7`. The barrier is unchanged for legacy gateways.
 > - Completed Simplified Chinese (`zh-Hans`) translations.
 > - Fork build identity: applicationId `com.hermes980823.relay.sideload`,
 >   signed with the fork owner's own keystore, so it installs side-by-side
