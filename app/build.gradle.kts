@@ -51,7 +51,7 @@ android {
         // migration. The old Internal-testing listing under Bailey's personal
         // account is being deleted; the DUNS-verified Axiom-Labs account is
         // exempt from Play's 14-day closed-testing rule. See RELEASE.md.
-        applicationId = "com.axiomlabs.hermesrelay"
+        applicationId = "com.hermes980823.relay"
         minSdk = 26
         targetSdk = 36
         versionCode = libs.versions.appVersionCode.get().toInt()
