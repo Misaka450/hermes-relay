@@ -37,6 +37,41 @@
 
 ---
 
+> **About this fork（关于本 fork）**
+>
+> This repository ([Misaka450/hermes-relay](https://github.com/Misaka450/hermes-relay))
+> is a personal fork of the upstream project
+> [Codename-11/hermes-relay](https://github.com/Codename-11/hermes-relay)
+> (Hermes-Relay by Axiom Labs), kept under the original MIT License — see
+> [LICENSE](LICENSE) (Copyright (c) 2026 Axiom Labs). All upstream code,
+> artwork, and documentation remain the work of the upstream authors and
+> contributors; this fork only adds the local changes listed below.
+>
+> Fork changes (relative to upstream `da782a8d`):
+>
+> - Hermes 1.0 gateway protocol compatibility in the Android client
+>   (`session.create` / `session.resume` / `prompt.submit` canonical params,
+>   generation-fenced approval/clarify responses, streaming event handling),
+>   including never sending the first-message auto-title on `session.create`
+>   (Hermes 1.0 treats `title` as a resume-by-title key).
+> - Completed Simplified Chinese (`zh-Hans`) translations.
+> - Fork build identity: applicationId `com.hermes980823.relay.sideload`,
+>   signed with the fork owner's own keystore, so it installs side-by-side
+>   with the upstream app.
+>
+> Credits: upstream Hermes-Relay —
+> [Codename-11/hermes-relay](https://github.com/Codename-11/hermes-relay)
+> and [Axiom Labs](https://codename-11.dev); the agent platform it talks to,
+> [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent).
+> Support the original project via its
+> [Releases](https://github.com/Codename-11/hermes-relay/releases) and
+> [Discussions](https://github.com/Codename-11/hermes-relay/discussions).
+>
+> 本仓库是上游项目 Codename-11/hermes-relay（Axiom Labs 的 Hermes-Relay，
+> MIT 许可）的个人 fork；上游代码、图片与文档的版权归原作者，本 fork 仅包含
+> 上面的本地改动（Hermes 1.0 协议适配、简体中文补齐、独立包名与签名）。
+> 感谢上游作者与贡献者，以及 Hermes Agent（NousResearch/hermes-agent）。
+
 ## What it is
 
 Hermes-Relay puts your [Hermes agent](https://github.com/NousResearch/hermes-agent) on the devices you actually carry. The brain stays on your own machine — Hermes-Relay is how you reach it.
