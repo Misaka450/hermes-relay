@@ -2,6 +2,7 @@ package com.hermesandroid.relay.viewmodel.connection
 
 import android.content.Context
 import com.hermesandroid.relay.data.BotGatewayRouteKey
+import com.hermesandroid.relay.data.DataStoreGatewayReplayWatermarkStore
 import com.hermesandroid.relay.network.upstream.ChatMode
 import com.hermesandroid.relay.network.upstream.DashboardApiClient
 import com.hermesandroid.relay.network.upstream.DashboardCookieStore
@@ -492,6 +493,7 @@ class UpstreamTransportController(
         client = GatewayChatClient(
             initialDashboardClient = dashboardClient,
             okHttpClient = gatewayHttpClient,
+            replayWatermarkStore = DataStoreGatewayReplayWatermarkStore(context),
             onGatewayUnsupported = {
                 updateGatewayAvailabilityIfCurrent(
                     connectionId,
@@ -573,6 +575,7 @@ class UpstreamTransportController(
                 initialDashboardClient = dashboardClient,
                 fixedSessionProfile = profile,
                 okHttpClient = gatewayHttpClient,
+                replayWatermarkStore = DataStoreGatewayReplayWatermarkStore(context),
             ).also { it.setKeepAliveInBackground(gatewayKeepAliveProvider()) },
         )
         if (retain) entry.retained = 1 else entry.activeRequests = 1

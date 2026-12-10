@@ -649,6 +649,63 @@ class GatewayEventMapper(
             return normalized.startsWith("[failed:") || normalized.startsWith("[skipped:")
         }
 
+        /**
+         * Decide how a replay window (`client.hello` per-session result or a
+         * legacy `session.events.since` result) must be applied. Mirrors the
+         * official client's window grading:
+         *
+         * - `error == "not_found"` → drop the durable cursor (the server has
+         *   forgotten the session; resuming from it is meaningless).
+         * - any other window `error` → keep the cursor untouched (retry next
+         *   reconnect; dropping would lose ground permanently).
+         * - `snapshot_required` → authoritative history must resync the
+         *   session; the window carries no usable frames.
+         * - `truncated` (without snapshot) → the frames are not a contiguous
+         *   suffix, so skip dispatch and jump the cursor forward.
+         * - otherwise → dispatch every frame in order, seq-gated against
+         *   [currentSeq] so a stale/overlapping window can't double-apply.
+         */
+        internal fun planGatewayReplayWindow(
+            window: JsonObject?,
+            currentSeq: Long,
+            currentEpoch: String?,
+        ): GatewayReplayWindowPlan = when {
+            window == null -> GatewayReplayWindowPlan.KeepCursor
+            window.string("error") == "not_found" -> GatewayReplayWindowPlan.DropCursor
+            !window.string("error").isNullOrBlank() -> GatewayReplayWindowPlan.KeepCursor
+            window.boolean("snapshot_required") == true -> GatewayReplayWindowPlan.SnapshotRequired
+            window.boolean("truncated") == true -> GatewayReplayWindowPlan.SkipTo(
+                targetSeq = maxOf(
+                    currentSeq,
+                    window.long("latest_seq") ?: 0L,
+                    window.long("last_sequence") ?: 0L,
+                ),
+                epoch = window.string("replay_epoch") ?: window.string("epoch"),
+            )
+            else -> {
+                val frames = (window["events"] as? JsonArray).orEmpty()
+                val ordered = frames
+                    .mapNotNull { it as? JsonObject }
+                    .sortedBy { it.long("seq") ?: Long.MIN_VALUE }
+                val fresh = ordered.filter { frame ->
+                    val seq = frame.long("seq")
+                    seq == null || seq > currentSeq
+                }
+                val lastSeq = fresh.lastOrNull()?.long("seq")
+                    ?: ordered.lastOrNull()?.long("seq")
+                    ?: window.long("last_sequence") ?: window.long("latest_seq")
+                    ?: currentSeq
+                val epoch = window.string("replay_epoch") ?: window.string("epoch")
+                    ?: fresh.lastOrNull()?.string("replay_epoch")
+                GatewayReplayWindowPlan.Dispatch(
+                    frames = fresh,
+                    advanceToSeq = maxOf(currentSeq, lastSeq),
+                    epoch = epoch,
+                    lastSequence = window.long("last_sequence") ?: window.long("latest_seq"),
+                )
+            }
+        }
+
         fun interactionRequest(type: String, payload: JsonObject?): GatewayAsk? = when (type) {
             "clarify.request" -> clarifyRequest(payload)
 

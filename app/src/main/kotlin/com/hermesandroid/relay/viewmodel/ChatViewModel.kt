@@ -3016,6 +3016,7 @@ class ChatViewModel : ViewModel() {
             previousClient?.setSessionNoticeListener(null)
             previousClient?.setChangeSignalListener(null)
             previousClient?.setVerificationListener(null)
+            previousClient?.onSnapshotRequiredSession = null
         }
         gatewayClient = client
         if (changed) {
@@ -3061,6 +3062,14 @@ class ChatViewModel : ViewModel() {
         }
         client?.setUnsolicitedTurnProvider { storedSessionId ->
             createGatewayInboundTurnRegistration(client, storedSessionId)
+        }
+        // Phase E: a hello replay window that demands authoritative resync
+        // (snapshot_required / truncated past retention) routes into the
+        // same history reconcile the cold-prewarm path uses.
+        client?.onSnapshotRequiredSession = { storedSessionId ->
+            if (gatewayClient === client) {
+                scheduleGatewayHistoryReconcile(storedSessionId)
+            }
         }
         client?.setSubagentEventListener { sessionId, profile, event ->
             if (gatewayClient === client && streamingEndpoint == "gateway" &&

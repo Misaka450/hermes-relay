@@ -382,6 +382,10 @@ class DashboardApiClient(
     private val sessionEnrichmentBudgetMillis: Long = SESSION_ENRICHMENT_BUDGET_MILLIS,
 ) {
     private val baseUrl: String = baseUrl.trim().trimEnd('/')
+
+    /** Normalized backend identity for replay watermarks (Phase E). */
+    internal val normalizedBaseUrl: String
+        get() = baseUrl
     private val sessionPrScanLock = Any()
     private val sessionPrScannedAt = mutableMapOf<String, Long>()
     private val sessionPrScanWasTerminal = mutableMapOf<String, Boolean>()

@@ -1747,4 +1747,112 @@ class GatewayEventMapperTest {
         assertEquals(1, r.billingStepUps.size)
         assertNull(GatewayEventMapper.parseBillingStepUpVerification(null))
     }
+
+    // ---------------------------------------------------------------------
+    // Phase E: planGatewayReplayWindow grading
+    // ---------------------------------------------------------------------
+
+    private fun plan(window: String?, seq: Long = 5L, epoch: String? = "e1") =
+        GatewayEventMapper.planGatewayReplayWindow(
+            window = window?.let(::obj),
+            currentSeq = seq,
+            currentEpoch = epoch,
+        )
+
+    @Test
+    fun `replay plan keeps cursor for missing window`() {
+        assertEquals(GatewayReplayWindowPlan.KeepCursor, plan(null))
+    }
+
+    @Test
+    fun `replay plan drops cursor only for not_found error`() {
+        assertEquals(
+            GatewayReplayWindowPlan.DropCursor,
+            plan("""{"error":"not_found"}"""),
+        )
+        // Any other non-blank error keeps the cursor (retry next reconnect).
+        assertEquals(
+            GatewayReplayWindowPlan.KeepCursor,
+            plan("""{"error":"temporarily_unavailable"}"""),
+        )
+        assertEquals(
+            GatewayReplayWindowPlan.KeepCursor,
+            plan("""{"error":"snapshot_expired"}"""),
+        )
+        // Blank error string is not an error.
+        val blank = plan("""{"error":"  ","events":[]}""") as GatewayReplayWindowPlan.Dispatch
+        assertEquals(5L, blank.advanceToSeq)
+    }
+
+    @Test
+    fun `replay plan snapshot required beats truncated`() {
+        assertEquals(
+            GatewayReplayWindowPlan.SnapshotRequired,
+            plan("""{"snapshot_required":true,"truncated":true,"latest_seq":99}"""),
+        )
+    }
+
+    @Test
+    fun `replay plan truncated skips to max cursor`() {
+        val skip = plan(
+            """{"truncated":true,"latest_seq":20,"last_sequence":30,"replay_epoch":"e2"}""",
+        ) as GatewayReplayWindowPlan.SkipTo
+        assertEquals(30L, skip.targetSeq)
+        assertEquals("e2", skip.epoch)
+        // Falls back to `epoch` key and never moves the cursor backwards.
+        val back = plan("""{"truncated":true,"latest_seq":3,"epoch":"e3"}""") as GatewayReplayWindowPlan.SkipTo
+        assertEquals(5L, back.targetSeq)
+        assertEquals("e3", back.epoch)
+    }
+
+    @Test
+    fun `replay plan dispatch filters stale sorts and advances`() {
+        val dispatch = plan(
+            """
+            {"replay_epoch":"e1","events":[
+              {"type":"message.delta","seq":7},
+              {"type":"message.start","seq":6},
+              {"type":"message.delta","seq":4},
+              {"type":"message.complete","seq":8}
+            ]}
+            """.trimIndent(),
+        ) as GatewayReplayWindowPlan.Dispatch
+        assertEquals(listOf(6L, 7L, 8L), dispatch.frames.map { it["seq"]!!.toString().toLong() })
+        assertEquals(8L, dispatch.advanceToSeq)
+        assertEquals("e1", dispatch.epoch)
+        assertNull(dispatch.lastSequence)
+    }
+
+    @Test
+    fun `replay plan dispatch empty window advances to last_sequence`() {
+        val dispatch = plan(
+            """{"events":[],"last_sequence":12}""",
+        ) as GatewayReplayWindowPlan.Dispatch
+        assertTrue(dispatch.frames.isEmpty())
+        assertEquals(12L, dispatch.advanceToSeq)
+        assertEquals(12L, dispatch.lastSequence)
+    }
+
+    @Test
+    fun `replay plan dispatch epoch precedence window then frame`() {
+        val windowEpoch = plan(
+            """{"replay_epoch":"win","epoch":"alt","events":[{"type":"message.delta","seq":9,"replay_epoch":"frame"}]}""",
+        ) as GatewayReplayWindowPlan.Dispatch
+        assertEquals("win", windowEpoch.epoch)
+        val frameEpoch = plan(
+            """{"events":[{"type":"message.delta","seq":9,"replay_epoch":"frame"}]}""",
+        ) as GatewayReplayWindowPlan.Dispatch
+        assertEquals("frame", frameEpoch.epoch)
+    }
+
+    @Test
+    fun `replay plan dispatch keeps frameless advancing on null seq`() {
+        // A frame without seq is always fresh (server-sent catch-up frames
+        // may omit seq on legacy windows); frames with seq are gated.
+        val dispatch = plan(
+            """{"events":[{"type":"message.delta"},{"type":"message.start","seq":6}]}""",
+        ) as GatewayReplayWindowPlan.Dispatch
+        assertEquals(2, dispatch.frames.size)
+        assertEquals(6L, dispatch.advanceToSeq)
+    }
 }

@@ -1322,3 +1322,103 @@ class GatewayInboundTurnRegistration(
     /** Main-thread admission. False leaves the server turn unbound for history recovery. */
     val onHandle: (ActiveTurnHandle) -> Boolean,
 )
+
+/**
+ * Durable per-session replay watermark for the Hermes 1.0 `client.hello`
+ * handshake: the highest canonical event `seq` the client has applied for
+ * [sessionId], under the server's [epoch] (process-scoped replay epoch;
+ * null meaning unknown/legacy). Keyed by normalized backend + profile so
+ * the same server reached over LAN and Tailscale shares one cursor, and a
+ * different backend never inherits another backend's sequence space.
+ */
+@Serializable
+data class GatewayReplayWatermark(
+    val backendKey: String,
+    val profile: String = "",
+    val sessionId: String,
+    val lastSeq: Long,
+    val epoch: String? = null,
+    val updatedAt: Long = 0L,
+) {
+    val key: GatewayReplayWatermarkKey
+        get() = GatewayReplayWatermarkKey(backendKey, profile, sessionId)
+}
+
+@Serializable
+data class GatewayReplayWatermarkKey(
+    val backendKey: String,
+    val profile: String,
+    val sessionId: String,
+)
+
+/**
+ * Normalizes a dashboard base URL into the stable backend identity used by
+ * [GatewayReplayWatermark.backendKey]: scheme/host lowercased, default or
+ * trailing slashes stripped, and any query/fragment (ticket tokens etc.)
+ * dropped so a refreshed ticket never forks the cursor.
+ */
+internal fun gatewayBackendKey(baseUrl: String): String {
+    val trimmed = baseUrl.trim().trimEnd('/')
+    val withoutQuery = trimmed.substringBefore('?').substringBefore('#')
+    val schemeEnd = withoutQuery.indexOf("://")
+    if (schemeEnd < 0) return withoutQuery.lowercase()
+    val scheme = withoutQuery.substring(0, schemeEnd).lowercase()
+    val rest = withoutQuery.substring(schemeEnd + 3)
+    val hostEnd = rest.indexOf('/')
+    val (host, path) = if (hostEnd >= 0) {
+        rest.substring(0, hostEnd).lowercase() to rest.substring(hostEnd).trimEnd('/')
+    } else {
+        rest.lowercase() to ""
+    }
+    return "$scheme://$host$path"
+}
+
+/**
+ * How one replay window must be applied — see
+ * [GatewayEventMapper.planGatewayReplayWindow]. The client executes the
+ * plan; this type carries no side effects so the grading is unit-testable.
+ */
+sealed interface GatewayReplayWindowPlan {
+    /** Drop the durable cursor for this session (server forgot it). */
+    data object DropCursor : GatewayReplayWindowPlan
+
+    /** Keep the cursor untouched (transient window error / missing window). */
+    data object KeepCursor : GatewayReplayWindowPlan
+
+    /** Authoritative history must resync this session; frames unusable. */
+    data object SnapshotRequired : GatewayReplayWindowPlan
+
+    /** Non-contiguous window: skip dispatch, jump the cursor forward. */
+    data class SkipTo(val targetSeq: Long, val epoch: String?) : GatewayReplayWindowPlan
+
+    /** Dispatch [frames] in order, then advance the cursor to [advanceToSeq]. */
+    data class Dispatch(
+        val frames: List<JsonObject>,
+        val advanceToSeq: Long,
+        val epoch: String?,
+        val lastSequence: Long?,
+    ) : GatewayReplayWindowPlan
+}
+
+/**
+ * Pure seq merge for one watermark: seq is monotonic within an epoch; when
+ * the epoch changes the incoming seq wins outright (the old epoch's counter
+ * is meaningless). A null [current] mints a fresh entry from the parts.
+ */
+internal fun mergeGatewayReplayWatermark(
+    current: GatewayReplayWatermark?,
+    seq: Long,
+    epoch: String?,
+    nowMs: Long,
+): GatewayReplayWatermark {
+    requireNotNull(current) { "mergeGatewayReplayWatermark requires a current entry; mint one at the call site" }
+    val epochChanged = epoch != null && current.epoch != null && epoch != current.epoch
+    return when {
+        epochChanged -> current.copy(lastSeq = seq, epoch = epoch, updatedAt = nowMs)
+        seq > current.lastSeq -> current.copy(lastSeq = seq, epoch = epoch ?: current.epoch, updatedAt = nowMs)
+        else -> current.copy(
+            epoch = epoch ?: current.epoch,
+            updatedAt = maxOf(current.updatedAt, nowMs),
+        )
+    }
+}

@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -108,6 +109,33 @@ class GatewayClientHarness(
 
     /** Optional durable-id -> live-id mapping for multi-session switch tests. */
     val resumeLiveSessionIds = ConcurrentHashMap<String, String>()
+
+    /** Phase E: park the client.hello answer until the test releases it. */
+    @Volatile
+    var helloGateEnabled = false
+
+    /** Phase E: counted down when a gated client.hello reaches the harness. */
+    val helloGateArrived = CountDownLatch(1)
+
+    /** Phase E: the gated hello responder thread waits on this latch. */
+    val helloGateRelease = CountDownLatch(1)
+
+    /** Phase E: gateway.ready advertises resumed_handshake (authority serves client.hello). */
+    @Volatile
+    var gatewayReadyResumedHandshake = false
+
+    /** Phase E: full client.hello result override; null = echo-empty default. */
+    @Volatile
+    var helloResultOverride: JsonObject? = null
+
+    /** Phase E: client.hello answered with -32601 (pre-hello authority). */
+    @Volatile
+    var helloMethodNotFound = false
+
+
+    /** Phase E: events array for legacy session.events.since windows. */
+    @Volatile
+    var sinceEventsOverride: List<JsonObject>? = null
 
     @Volatile
     var steerStatus = "queued"
@@ -317,6 +345,41 @@ class GatewayClientHarness(
                 )
                 return
             }
+            if (method == "client.hello" && helloMethodNotFound) {
+                webSocket.send(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id.toLong())
+                        put("error", buildJsonObject {
+                            put("code", -32601)
+                            put("message", "Method not found: client.hello")
+                        })
+                    }.toString(),
+                )
+                return
+            }
+            // Phase E deterministic ordering: the gated hello answer is
+            // parked on a responder thread until the test releases it, so
+            // onMessage never blocks the server reader thread (which would
+            // stall the resume ack the test is waiting for). Intercepting
+            // before the generic compute also suppresses its error reply.
+            if (method == "client.hello" && helloGateEnabled) {
+                helloGateArrived.countDown()
+                val gatedResult = helloResultOverride
+                    ?: buildJsonObject { put("per_session_replay", JsonObject(emptyMap())) }
+                val gatedId = id.toLong()
+                Thread {
+                    helloGateRelease.await()
+                    webSocket.send(
+                        buildJsonObject {
+                            put("jsonrpc", "2.0")
+                            put("id", gatedId)
+                            put("result", gatedResult)
+                        }.toString(),
+                    )
+                }.start()
+                return
+            }
             val configKey = (params["key"] as? JsonPrimitive)?.contentOrNull
             if (
                 (method == "config.get" || method == "config.set") &&
@@ -430,7 +493,16 @@ class GatewayClientHarness(
                     })))
                 }
                 "file.attach" -> fileAttachPayload
-                "session.events.since" -> buildJsonObject { put("open_requests", recoveryOpenRequests ?: JsonArray(emptyList())) }
+                "client.hello" ->
+                    if (helloMethodNotFound) {
+                        null
+                    } else {
+                        helloResultOverride ?: buildJsonObject { put("per_session_replay", JsonObject(emptyMap())) }
+                    }
+                "session.events.since" -> buildJsonObject {
+                    put("open_requests", recoveryOpenRequests ?: JsonArray(emptyList()))
+                    sinceEventsOverride?.let { put("events", JsonArray(it)) }
+                }
                 "clarify.lock" -> buildJsonObject {
                     put("status", askResponseStatus)
                     put("remaining", JsonArray(if (params["question_id"] == JsonPrimitive("b")) emptyList() else listOf(JsonPrimitive("b"))))
@@ -713,11 +785,14 @@ class GatewayClientHarness(
     }
 
     fun sendGatewayReady(webSocket: WebSocket) {
-        if (gatewayReadySessionAuthority) {
+        if (gatewayReadySessionAuthority || gatewayReadyResumedHandshake) {
             webSocket.send(
                 eventFrame(
                     "gateway.ready",
-                    buildJsonObject { put("session_authority", true) },
+                    buildJsonObject {
+                        if (gatewayReadySessionAuthority) put("session_authority", true)
+                        if (gatewayReadyResumedHandshake) put("resumed_handshake", true)
+                    },
                     null,
                 ),
             )
@@ -725,6 +800,25 @@ class GatewayClientHarness(
             webSocket.send(eventFrame("gateway.ready", null, null))
         }
     }
+
+    /** Event frame with an optional seq in params (Phase E watermark path). */
+    fun eventFrameWithSeq(
+        type: String,
+        payload: JsonObject?,
+        sessionId: String?,
+        seq: Long?,
+        epoch: String? = null,
+    ): String = buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("method", "event")
+        put("params", buildJsonObject {
+            put("type", type)
+            if (payload != null) put("payload", payload)
+            if (sessionId != null) put("session_id", sessionId)
+            if (seq != null) put("seq", seq)
+            if (epoch != null) put("replay_epoch", epoch)
+        })
+    }.toString()
 
     fun awaitRpc(method: String): JsonObject {
         val deadline = System.currentTimeMillis() + 5_000
@@ -997,6 +1091,10 @@ class GatewayChatClientTest {
         assertEquals("jsonrpc:\"srq-second\"", r.interactions.last().requestId)
         client.clearSession()
         assertTrue(client.respondAsk(r.interactions.last(), "once").isFailure)
+        // The first approval's accepted response is sent synchronously by
+        // respondAsk, but the harness offers it to serverResponses on its
+        // reader thread — wait for it to land before counting.
+        awaitCondition { harness.serverResponses.size == 1 }
         assertEquals(1, harness.serverResponses.size)
     }
 
@@ -1077,6 +1175,10 @@ class GatewayChatClientTest {
     private lateinit var harness: GatewayClientHarness
     private lateinit var scope: CoroutineScope
     private lateinit var client: GatewayChatClient
+    private lateinit var replayStore: com.hermesandroid.relay.data.InMemoryGatewayReplayWatermarkStore
+
+    /** Phase E: onSnapshotRequiredSession invocations (session ids). */
+    private val snapshotRequiredSessions = ConcurrentLinkedQueue<String>()
     private var unsupportedMarked = false
     private var signInRequiredMarked = false
     private var unreachableMarked = false
@@ -1132,6 +1234,8 @@ class GatewayChatClientTest {
 
     private fun buildClient(
         rpcTimeoutMs: Long = 15_000L,
+        replayWatermarks: com.hermesandroid.relay.data.GatewayReplayWatermarkStore =
+            com.hermesandroid.relay.data.InMemoryGatewayReplayWatermarkStore(),
         promptSubmitTimeoutMs: Long = 1_800_000L,
         turnIdleTimeoutMs: Long = 180_000L,
         sessionReadyTimeoutMs: Long = 300_000L,
@@ -1144,6 +1248,7 @@ class GatewayChatClientTest {
             controlReadTimeoutMillis = ticketTimeoutMs,
         ),
         okHttpClient = OkHttpClient(),
+        replayWatermarkStore = replayWatermarks,
         callbackDispatcher = callbackDispatcher,
         onGatewayUnsupported = { unsupportedMarked = true },
         onGatewaySignInRequired = { signInRequiredMarked = true },
@@ -1208,6 +1313,16 @@ class GatewayChatClientTest {
         )
     }
 
+    /**
+     * Phase E rebuild: fresh client (and fresh scope, since shutdown cancels
+     * the old scope's Job) bound to the SAME durable [replayStore].
+     */
+    private fun rebuildClientHello() {
+        client.shutdown()
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        client = buildClient(replayWatermarks = replayStore)
+    }
+
     private fun waitUntil(timeoutMs: Long = 2_000L, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!condition() && System.currentTimeMillis() < deadline) {
@@ -1224,7 +1339,44 @@ class GatewayChatClientTest {
         signInRequiredMarked = false
         unreachableMarked = false
         readyMarked = false
-        client = buildClient()
+        replayStore = com.hermesandroid.relay.data.InMemoryGatewayReplayWatermarkStore()
+        snapshotRequiredSessions.clear()
+        client = buildClient(replayWatermarks = replayStore)
+    }
+
+    /** Phase E: a fresh client bound to the shared [replayStore]. */
+    private fun buildHelloClient(
+        rpcTimeoutMs: Long = 15_000L,
+    ): GatewayChatClient = GatewayChatClient(
+        initialDashboardClient = DashboardApiClient(
+            baseUrl = harness.server.url("/").toString().trimEnd('/'),
+            okHttpClient = OkHttpClient(),
+        ),
+        okHttpClient = OkHttpClient(),
+        replayWatermarkStore = replayStore,
+        scope = scope,
+        rpcTimeoutMs = rpcTimeoutMs,
+    )
+
+    private suspend fun seedReplayWatermark(
+        sessionId: String,
+        lastSeq: Long,
+        epoch: String? = null,
+        profile: String = "default",
+        updatedAt: Long = 1_000L,
+    ) {
+        replayStore.record(
+            GatewayReplayWatermark(
+                backendKey = gatewayBackendKey(
+                    harness.server.url("/").toString().trimEnd('/'),
+                ),
+                profile = profile,
+                sessionId = sessionId,
+                lastSeq = lastSeq,
+                epoch = epoch,
+                updatedAt = updatedAt,
+            ),
+        )
     }
 
     @After
@@ -1245,7 +1397,9 @@ class GatewayChatClientTest {
         val response = client.usageBars().getOrThrow()
 
         assertEquals("Pro", (response["plan_name"] as? JsonPrimitive)?.contentOrNull)
-        assertEquals("usage.bars", harness.rpcLog.last().first)
+        // Phase D seed (free_tier.status on ready) races this call on the
+        // same socket, so assert membership rather than rpcLog.last().
+        assertTrue(harness.rpcLog.any { it.first == "usage.bars" })
         assertTrue(harness.rpcLog.none { it.first == "account.usage" })
     }
 
@@ -3533,8 +3687,6 @@ class GatewayChatClientTest {
         assertFalse(create.containsKey("provider"))
         assertEquals("high", (create["reasoning"] as? JsonPrimitive)?.contentOrNull)
         assertEquals("priority", (create["service_tier"] as? JsonPrimitive)?.contentOrNull)
-        assertFalse(create.containsKey("reasoning"))
-        assertFalse(create.containsKey("service_tier"))
         assertFalse(create.containsKey("reasoning_effort"))
         assertFalse(create.containsKey("fast"))
     }
@@ -6001,5 +6153,248 @@ class GatewayChatClientTest {
         assertTrue("late completion was dropped", r.completeLatch.await(5, TimeUnit.SECONDS))
         assertTrue(r.errors.isEmpty())
         assertTrue(r.preflightFailures.isEmpty())
+    }
+
+    // ---------------------------------------------------------------------
+    // Phase E: Hermes 1.0 client.hello replay handshake
+    // ---------------------------------------------------------------------
+
+    private fun replayFrame(
+        type: String,
+        sessionId: String,
+        seq: Long,
+        payload: JsonObject? = null,
+        epoch: String? = null,
+    ): JsonObject = buildJsonObject {
+        put("type", type)
+        if (payload != null) put("payload", payload)
+        put("session_id", sessionId)
+        put("seq", seq)
+        if (epoch != null) put("replay_epoch", epoch)
+    }
+
+    @Test
+    fun `hello replay dispatches window frames and advances watermark`() = runBlocking {
+        harness.gatewayReadyResumedHandshake = true
+        seedReplayWatermark(sessionId = "live-resumed", lastSeq = 5L, epoch = "e1")
+        // Events arrive out of order with a stale frame (seq 4 <= cursor 5)
+        // that must be filtered out; dispatch must sort ascending.
+        harness.helloResultOverride = buildJsonObject {
+            put("per_session_replay", buildJsonObject {
+                put("live-resumed", buildJsonObject {
+                    put("replay_epoch", "e1")
+                    put("events", buildJsonArray {
+                        add(replayFrame("message.delta", "live-resumed", 4L, buildJsonObject { put("text", "stale") }))
+                        add(replayFrame("message.delta", "live-resumed", 7L, buildJsonObject { put("text", "replayed") }))
+                        add(replayFrame("message.start", "live-resumed", 6L))
+                        add(replayFrame("message.complete", "live-resumed", 8L, buildJsonObject { put("text", "replayed-done") }))
+                    })
+                })
+            })
+        }
+        val r = Recorder()
+        client.setUnsolicitedTurnProvider {
+            GatewayInboundTurnRegistration(r.callbacks) { true }
+        }
+        client.onSnapshotRequiredSession = { snapshotRequiredSessions += it }
+
+        // Phase E ordering: resume must bind liveSessionId BEFORE the hello
+        // replay dispatches (an unsolicited turn only binds on an exact live
+        // match). Gate the hello answer on a latch the harness parks on;
+        // prewarm's resume ack arrives on the same reader thread, so the
+        // gate must not block it — the harness counts arrival and parks
+        // only the hello response on a separate responder thread.
+        harness.helloGateEnabled = true
+        val prewarmed = async(Dispatchers.IO) { client.prewarmAwait("stored-session") }
+        assertTrue("hello never arrived at gate", harness.helloGateArrived.await(5, TimeUnit.SECONDS))
+        assertTrue("prewarm resume never completed", withTimeoutOrNull(5_000) { prewarmed.await() } == true)
+        harness.helloGateRelease.countDown()
+        assertTrue("hello turn never completed", r.completeLatch.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf("replayed"), r.textDeltas.toList())
+        assertTrue("stale frame leaked: ${r.errors}", r.errors.isEmpty())
+
+        // Hello params carried the durable cursor + epoch + profile.
+        val helloParams = harness.awaitRpc("client.hello")
+        val watermarks = helloParams["watermarks"] as? JsonObject
+        assertEquals(5L, (watermarks?.get("live-resumed") as? JsonPrimitive)?.longOrNull)
+        val epochs = helloParams["session_epochs"] as? JsonObject
+        assertEquals("e1", (epochs?.get("live-resumed") as? JsonPrimitive)?.contentOrNull)
+        val profiles = helloParams["session_profiles"] as? JsonObject
+        assertEquals("default", (profiles?.get("live-resumed") as? JsonPrimitive)?.contentOrNull)
+
+        // Cursor advanced to the window tail and persisted to the store.
+        awaitCondition {
+            runBlocking { replayStore.readAll() }.any { it.sessionId == "live-resumed" && it.lastSeq == 8L }
+        }
+        assertTrue(snapshotRequiredSessions.isEmpty())
+    }
+
+    @Test
+    fun `hello not_found window drops the durable cursor`() = runBlocking {
+        harness.gatewayReadyResumedHandshake = true
+        seedReplayWatermark(sessionId = "live-resumed", lastSeq = 5L)
+        harness.helloResultOverride = buildJsonObject {
+            put("per_session_replay", buildJsonObject {
+                put("live-resumed", buildJsonObject { put("error", "not_found") })
+            })
+        }
+        client.onSnapshotRequiredSession = { snapshotRequiredSessions += it }
+
+        assertTrue(client.observeAwait())
+        harness.awaitRpc("client.hello")
+        awaitCondition {
+            runBlocking { replayStore.readAll() }.none { it.sessionId == "live-resumed" }
+        }
+        assertTrue(snapshotRequiredSessions.isEmpty())
+    }
+
+    @Test
+    fun `hello transient window error keeps the durable cursor`() = runBlocking {
+        harness.gatewayReadyResumedHandshake = true
+        seedReplayWatermark(sessionId = "live-resumed", lastSeq = 5L)
+        harness.helloResultOverride = buildJsonObject {
+            put("per_session_replay", buildJsonObject {
+                put("live-resumed", buildJsonObject { put("error", "temporarily_unavailable") })
+            })
+        }
+
+        assertTrue(client.observeAwait())
+        harness.awaitRpc("client.hello")
+        // KeepCursor: give the apply loop time to (not) drop, then verify.
+        Thread.sleep(300)
+        val stored = runBlocking { replayStore.readAll() }
+        assertEquals(5L, stored.single { it.sessionId == "live-resumed" }.lastSeq)
+    }
+
+    @Test
+    fun `hello snapshot_required window drops cursor and signals resync`() = runBlocking {
+        harness.gatewayReadyResumedHandshake = true
+        seedReplayWatermark(sessionId = "live-resumed", lastSeq = 5L)
+        harness.helloResultOverride = buildJsonObject {
+            put("per_session_replay", buildJsonObject {
+                put("live-resumed", buildJsonObject { put("snapshot_required", true) })
+            })
+        }
+        client.onSnapshotRequiredSession = { snapshotRequiredSessions += it }
+
+        assertTrue(client.observeAwait())
+        harness.awaitRpc("client.hello")
+        awaitCondition { snapshotRequiredSessions.contains("live-resumed") }
+        awaitCondition {
+            runBlocking { replayStore.readAll() }.none { it.sessionId == "live-resumed" }
+        }
+    }
+
+    @Test
+    fun `hello truncated window skips dispatch and jumps cursor`() = runBlocking {
+        harness.gatewayReadyResumedHandshake = true
+        seedReplayWatermark(sessionId = "live-resumed", lastSeq = 5L)
+        harness.helloResultOverride = buildJsonObject {
+            put("per_session_replay", buildJsonObject {
+                put("live-resumed", buildJsonObject {
+                    put("truncated", true)
+                    put("latest_seq", 20L)
+                    put("replay_epoch", "e2")
+                    put("events", buildJsonArray {
+                        add(replayFrame("message.delta", "live-resumed", 9L, buildJsonObject { put("text", "must-not-dispatch") }))
+                    })
+                })
+            })
+        }
+        val r = Recorder()
+        client.setUnsolicitedTurnProvider {
+            GatewayInboundTurnRegistration(r.callbacks) { true }
+        }
+
+        assertTrue(client.observeAwait())
+        harness.awaitRpc("client.hello")
+        awaitCondition {
+            runBlocking { replayStore.readAll() }.any {
+                it.sessionId == "live-resumed" && it.lastSeq == 20L && it.epoch == "e2"
+            }
+        }
+        Thread.sleep(200)
+        // No live session + no dispatched frame: nothing reached callbacks.
+        assertTrue(r.textDeltas.isEmpty())
+        assertEquals(0, r.starts.get())
+    }
+
+    @Test
+    fun `hello method not found falls back to legacy events since`() = runBlocking {
+        harness.gatewayReadyResumedHandshake = true
+        harness.helloMethodNotFound = true
+        seedReplayWatermark(sessionId = "live-resumed", lastSeq = 5L)
+        harness.sinceEventsOverride = listOf(
+            replayFrame("message.delta", "live-resumed", 6L, buildJsonObject { put("text", "legacy") }),
+        )
+        val r = Recorder()
+        client.setUnsolicitedTurnProvider {
+            GatewayInboundTurnRegistration(r.callbacks) { true }
+        }
+
+        assertTrue(client.prewarmAwait("stored-session"))
+        // Legacy probe params: cursor alias, and no replay_epoch key when
+        // the stored epoch is null (the legacy method rejects unknown keys).
+        val sinceParams = harness.awaitRpc("session.events.since")
+        assertEquals("live-resumed", (sinceParams["session_id"] as? JsonPrimitive)?.contentOrNull)
+        assertEquals(5L, (sinceParams["last_seen"] as? JsonPrimitive)?.longOrNull)
+        assertFalse(sinceParams.containsKey("replay_epoch"))
+        // client.capabilities was still sent on the hello failure path.
+        awaitCondition { harness.rpcLog.any { it.first == "client.capabilities" } }
+
+        // The legacy window's frame landed (no live-turn text asserted: the
+        // probe may race prewarm's resume, so only the cursor is checked).
+        awaitCondition {
+            runBlocking { replayStore.readAll() }.any { it.sessionId == "live-resumed" && it.lastSeq == 6L }
+        }
+    }
+
+    @Test
+    fun `legacy events since carries replay epoch only when held`() = runBlocking {
+        harness.gatewayReadyResumedHandshake = true
+        harness.helloMethodNotFound = true
+        seedReplayWatermark(sessionId = "live-resumed", lastSeq = 5L, epoch = "e1")
+        harness.sinceEventsOverride = emptyList()
+
+        assertTrue(client.observeAwait())
+        val sinceParams = harness.awaitRpc("session.events.since")
+        assertEquals("e1", (sinceParams["replay_epoch"] as? JsonPrimitive)?.contentOrNull)
+        assertEquals(5L, (sinceParams["last_seen"] as? JsonPrimitive)?.longOrNull)
+    }
+
+    @Test
+    fun `live sequenced frames persist watermark across client rebuild`() = runBlocking {
+        // Plain legacy ready (no resumed_handshake): live frames still
+        // record seq/epoch into the durable store.
+        assertTrue(client.prewarmAwait("stored-session"))
+        val ws = harness.awaitServerSocket()
+        ws.send(
+            harness.eventFrameWithSeq(
+                "message.delta",
+                buildJsonObject { put("text", "hello") },
+                "live-resumed",
+                seq = 42L,
+                epoch = "e9",
+            ),
+        )
+        awaitCondition {
+            runBlocking { replayStore.readAll() }.any {
+                it.sessionId == "live-resumed" && it.lastSeq == 42L && it.epoch == "e9"
+            }
+        }
+
+        // Rebuild a fresh client over the SAME store: the next hello must
+        // present the persisted cursor.
+        harness.gatewayReadyResumedHandshake = true
+        harness.helloResultOverride = buildJsonObject {
+            put("per_session_replay", JsonObject(emptyMap()))
+        }
+        rebuildClientHello()
+        assertTrue(client.observeAwait())
+        val helloParams = harness.awaitRpc("client.hello")
+        val watermarks = helloParams["watermarks"] as? JsonObject
+        assertEquals(42L, (watermarks?.get("live-resumed") as? JsonPrimitive)?.longOrNull)
+        val epochs = helloParams["session_epochs"] as? JsonObject
+        assertEquals("e9", (epochs?.get("live-resumed") as? JsonPrimitive)?.contentOrNull)
     }
 }

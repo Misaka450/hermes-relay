@@ -8,6 +8,8 @@ import com.hermesandroid.relay.data.GatewayProfileCreateRequest
 import com.hermesandroid.relay.data.GatewayProfileCreateResult
 import com.hermesandroid.relay.data.GatewayProfileDescription
 import com.hermesandroid.relay.data.GatewayProfileEditorClient
+import com.hermesandroid.relay.data.GatewayReplayWatermarkStore
+import com.hermesandroid.relay.data.InMemoryGatewayReplayWatermarkStore
 import com.hermesandroid.relay.data.GatewayProfileEditorUnsupportedException
 import com.hermesandroid.relay.data.GatewayProfileManagementUnsupportedException
 import com.hermesandroid.relay.data.GatewayProfilePatch
@@ -102,6 +104,14 @@ class GatewayChatClient(
     initialDashboardClient: DashboardApiClient,
     private val fixedSessionProfile: String? = null,
     okHttpClient: OkHttpClient? = null,
+    /**
+     * Durable replay-watermark store for the Hermes 1.0 `client.hello`
+     * handshake (Phase E). Null keeps an ephemeral in-memory store so the
+     * hello/catch-up still works within one client lifetime; production
+     * passes the DataStore-backed store so cursors survive process death.
+     */
+    replayWatermarkStore: GatewayReplayWatermarkStore =
+        InMemoryGatewayReplayWatermarkStore(),
     private val callbackDispatcher: (block: () -> Unit) -> Unit = MainThreadDispatcher,
     /** Surface for "this server has no usable /api/ws" — flips availability to Unsupported. */
     private val onGatewayUnsupported: () -> Unit = {},
@@ -125,6 +135,38 @@ class GatewayChatClient(
     /** Random source for ordinary reconnect full-jitter. */
     private val reconnectJitterUnit: () -> Double = { kotlin.random.Random.nextDouble() },
 ) : GatewayProfileEditorClient {
+    private val replayWatermarkStoreField = replayWatermarkStore
+
+    /**
+     * Phase E hello hold: while non-null for the current [readySignal], live
+     * event frames are buffered (in arrival order) instead of routed, so the
+     * folded `client.hello` replay windows dispatch first. Cleared and
+     * drained by [drainReplayHold] once the handshake settles. Guarded by
+     * [replayHoldLock]; the buffer is only ever touched under that lock.
+     */
+    private val replayHoldLock = Any()
+    private val replayHoldBuffer = ArrayDeque<JsonObject>()
+    private var replayHoldConnection: CompletableDeferred<Unit>? = null
+
+    /** In-memory mirror of [replayWatermarkStoreField] read on the frame thread. */
+    private val replayWatermarks = ConcurrentHashMap<
+        GatewayReplayWatermarkKey,
+        GatewayReplayWatermark,
+    >()
+
+    /**
+     * Pre-loads the durable cursors into [replayWatermarks] so the hello
+     * frame can be assembled synchronously on the ready frame (create/resume
+     * must never outrun it). Best-effort warm-up at construction; refreshed
+     * again on every ready. Failures just start cold.
+     */
+    init {
+        scope.launch {
+            runCatching { replayWatermarkStoreField.readAll() }.getOrDefault(emptyList())
+                .forEach { replayWatermarks[it.key] = it }
+        }
+    }
+
     /** Hermes 1.0 canonical create accepts cli/tui/gui/acp/tool/oneshot; "webui" is rejected (4001). */
     private val sessionSource = "gui"
 
@@ -3723,6 +3765,13 @@ class GatewayChatClient(
         _connectionState.value = GatewayConnectionState.Connecting
         val ready = CompletableDeferred<Unit>()
         readySignal = ready
+        // A new socket supersedes any Phase E hello hold from the previous
+        // one: buffered frames belong to the dead connection. The hold flag
+        // itself is (re)armed by the gateway.ready branch on this socket.
+        synchronized(replayHoldLock) {
+            replayHoldConnection = null
+            replayHoldBuffer.clear()
+        }
         synchronized(serverRequestLock) {
             openServerRequests.clear()
             deferredServerRequests.clear()
@@ -4562,8 +4611,288 @@ class GatewayChatClient(
         val payload = params["payload"] as? JsonObject
         val eventSessionId = params.stringField("session_id")
 
+        // Phase E: advance this session's replay cursor from the canonical
+        // seq stamp BEFORE routing, so even foreign/background frames keep
+        // their reconnect catch-up ground. Best-effort: seq is only an
+        // optimization signal; routing never waits on the durable write.
+        val eventSeq = (params["seq"] as? JsonPrimitive)?.longOrNull
+        if (eventSeq != null && !eventSessionId.isNullOrBlank()) {
+            recordLiveReplayWatermark(
+                sessionId = eventSessionId,
+                seq = eventSeq,
+                epoch = params.stringField("replay_epoch")?.takeIf { it.isNotBlank() },
+            )
+        }
+
+        // Phase E: while the folded hello handshake is in flight on this
+        // socket, buffer live event frames so the replay windows dispatch
+        // first. Seq recording above still advances (it is order-free);
+        // routing resumes via [drainReplayHold].
+        if (isReplayHeld(ready)) {
+            synchronized(replayHoldLock) { replayHoldBuffer.addLast(params) }
+            return
+        }
+
         handleEvent(type, payload, eventSessionId, ready)
     }
+
+    // ---------------------------------------------------------------------
+    // Phase E replay watermarks (Hermes 1.0 client.hello / session.events.since)
+    // ---------------------------------------------------------------------
+
+    /** Normalized backend identity for watermark keys (see gatewayBackendKey). */
+    private fun replayBackendKey(): String = gatewayBackendKey(dashboardClient.normalizedBaseUrl)
+
+    private fun replayProfileFor(sessionId: String): String {
+        fixedSessionProfile?.let { return it }
+        if (sessionId == liveSessionId || sessionId == storedSessionId) {
+            return liveSessionProfile.orEmpty()
+        }
+        return backgroundTurns[sessionId]?.profile.orEmpty()
+    }
+
+    private fun isReplayHeld(connection: CompletableDeferred<Unit>): Boolean =
+        synchronized(replayHoldLock) { replayHoldConnection === connection }
+
+    /**
+     * Release the Phase E hello hold for [connection] and route every
+     * buffered live frame, in arrival order. Called from the hello launch's
+     * finally: replay windows have already dispatched, so buffered frames
+     * now land on the turn state the replay created (e.g. an unsolicited
+     * turn bound by the window's message.start). A hold belonging to a
+     * newer socket is left untouched.
+     */
+    private fun drainReplayHold(connection: CompletableDeferred<Unit>) {
+        val buffered = synchronized(replayHoldLock) {
+            if (replayHoldConnection !== connection) return
+            replayHoldConnection = null
+            replayHoldBuffer.toList().also { replayHoldBuffer.clear() }
+        }
+        for (parked in buffered) {
+            val parkedType = parked.stringField("type") ?: continue
+            val parkedPayload = parked["payload"] as? JsonObject
+            val parkedSession = parked.stringField("session_id")
+            handleEvent(parkedType, parkedPayload, parkedSession, connection)
+        }
+    }
+
+    /**
+     * Record one live canonical frame's seq into the in-memory mirror and
+     * persist it (fire-and-forget on [scope]). Called on the frame thread;
+     * must stay cheap — the durable write is a small JSON set rewrite.
+     */
+    private fun recordLiveReplayWatermark(sessionId: String, seq: Long, epoch: String?) {
+        val key = GatewayReplayWatermarkKey(
+            backendKey = replayBackendKey(),
+            profile = replayProfileFor(sessionId),
+            sessionId = sessionId,
+        )
+        val current = replayWatermarks[key]
+        val merged = if (current == null) {
+            GatewayReplayWatermark(
+                backendKey = key.backendKey,
+                profile = key.profile,
+                sessionId = key.sessionId,
+                lastSeq = seq,
+                epoch = epoch,
+                updatedAt = System.currentTimeMillis(),
+            )
+        } else {
+            mergeGatewayReplayWatermark(current, seq = seq, epoch = epoch, nowMs = System.currentTimeMillis())
+        }
+        if (merged == current) return
+        replayWatermarks[key] = merged
+        scope.launch { runCatching { replayWatermarkStoreField.record(merged) } }
+    }
+
+    /**
+     * Seed the in-memory mirror from the durable store. Called when this
+     * socket's gateway.ready arrives, before hello is built. Returns the
+     * stored entries for this backend.
+     */
+    private suspend fun loadReplayWatermarks(): List<GatewayReplayWatermark> {
+        val backend = replayBackendKey()
+        val stored = runCatching { replayWatermarkStoreField.readForBackend(backend) }
+            .getOrDefault(emptyList())
+        for (entry in stored) replayWatermarks[entry.key] = entry
+        return stored
+    }
+
+    /**
+     * Duck-typed `client.hello` handshake (Hermes 1.0 session authority):
+     * advertise `server_requests`, carry durable per-session watermarks
+     * (+epochs/profiles when known), and fold the per-session replay windows
+     * back through the normal routing path. Any hello failure (method not
+     * found, timeout, malformed result) falls back to the legacy per-session
+     * `session.events.since` catch-up on the SAME socket.
+     */
+    private suspend fun performGatewayHello(
+        connection: CompletableDeferred<Unit>,
+        stored: List<GatewayReplayWatermark>,
+    ) {
+        val params = buildJsonObject {
+            put("capabilities", buildJsonObject { put("server_requests", true) })
+            if (stored.isNotEmpty()) {
+                put("watermarks", buildJsonObject {
+                    stored.forEach { put(it.sessionId, it.lastSeq) }
+                })
+                val epochs = stored.filter { !it.epoch.isNullOrBlank() }
+                if (epochs.isNotEmpty()) {
+                    put("session_epochs", buildJsonObject {
+                        epochs.forEach { put(it.sessionId, it.epoch) }
+                    })
+                }
+                val profiles = stored.filter { it.profile.isNotBlank() }
+                if (profiles.isNotEmpty()) {
+                    put("session_profiles", buildJsonObject {
+                        profiles.forEach { put(it.sessionId, it.profile) }
+                    })
+                }
+            }
+        }
+        val result = rpc("client.hello", params, expectedConnection = connection).getOrNull()
+        if (result == null) {
+            // Pre-authority gateway (or a mid-handshake drop): same-socket
+            // legacy catch-up. Capabilities are re-advertised by the caller
+            // only on the no-hello path; here hello was attempted, so send
+            // the bare advertisement before the per-session probes.
+            sendClientCapabilities()
+            replayViaLegacyEventsSince(connection, stored)
+            return
+        }
+        result.stringField("skin_etag")?.takeIf { it.isNotBlank() }?.let { etag ->
+            lastSkinEtag = etag
+        }
+        applyHelloOpenRequests(result)
+        val windows = (result["per_session_replay"] as? JsonObject) ?: JsonObject(emptyMap())
+        for (entry in stored) {
+            applyReplayWindow(
+                entry = entry,
+                window = windows[entry.sessionId] as? JsonObject,
+                connection = connection,
+            )
+        }
+    }
+
+    /** Remembered skin etag from the last hello (store-only; no UI action yet). */
+    @Volatile
+    private var lastSkinEtag: String? = null
+
+    private fun applyHelloOpenRequests(helloResult: JsonObject) {
+        val openRequests = helloResult["open_requests"] as? JsonArray ?: return
+        val sessionId = liveSessionId ?: return
+        // Route through the same retire/dedupe path as resume snapshots:
+        // stamp a fresh boundary so only requests at-or-before it retire.
+        val stamped = JsonObject(
+            helloResult + ("_android_request_sequence" to JsonPrimitive(serverRequestSequence.get())),
+        )
+        if (openRequests.isNotEmpty() || stamped.isNotEmpty()) {
+            replayServerRequests(stamped, sessionId)
+        }
+    }
+
+    /**
+     * Apply one replay window through [GatewayEventMapper.planGatewayReplayWindow]
+     * and execute its plan: dispatch frames through [handleEvent] (the live
+     * routing path), move/keep/drop the durable cursor, and on
+     * snapshot-required sessions trigger the existing authoritative-history
+     * reconcile via [onSnapshotRequiredSession].
+     */
+    private suspend fun applyReplayWindow(
+        entry: GatewayReplayWatermark,
+        window: JsonObject?,
+        connection: CompletableDeferred<Unit>,
+    ) {
+        val current = replayWatermarks[entry.key] ?: entry
+        val plan = GatewayEventMapper.planGatewayReplayWindow(
+            window = window,
+            currentSeq = current.lastSeq,
+            currentEpoch = current.epoch,
+        )
+        when (plan) {
+            is GatewayReplayWindowPlan.DropCursor -> {
+                replayWatermarks.remove(entry.key)
+                runCatching { replayWatermarkStoreField.drop(entry.key) }
+            }
+            GatewayReplayWindowPlan.KeepCursor -> Unit
+            GatewayReplayWindowPlan.SnapshotRequired -> {
+                replayWatermarks.remove(entry.key)
+                runCatching { replayWatermarkStoreField.drop(entry.key) }
+                onSnapshotRequiredSession?.invoke(entry.sessionId)
+            }
+            is GatewayReplayWindowPlan.SkipTo -> {
+                advanceWatermark(entry.key, plan.targetSeq, plan.epoch)
+            }
+            is GatewayReplayWindowPlan.Dispatch -> {
+                val ready = readySignal ?: return
+                for (frameElement in plan.frames) {
+                    val frameType = frameElement.stringField("type") ?: continue
+                    val frameSession = frameElement.stringField("session_id")
+                        ?: entry.sessionId
+                    val framePayload = frameElement["payload"] as? JsonObject
+                    handleEvent(frameType, framePayload, frameSession, ready)
+                }
+                advanceWatermark(entry.key, plan.advanceToSeq, plan.epoch)
+                // Per-window open_requests (hello windows carry their own;
+                // the plan does not surface them, and the hello top level
+                // already folded the deduped union for the live session).
+            }
+        }
+    }
+
+    private fun advanceWatermark(
+        key: GatewayReplayWatermarkKey,
+        seq: Long,
+        epoch: String?,
+    ) {
+        val current = replayWatermarks[key] ?: return
+        val merged = mergeGatewayReplayWatermark(current, seq = seq, epoch = epoch, nowMs = System.currentTimeMillis())
+        if (merged == current) return
+        replayWatermarks[key] = merged
+        scope.launch { runCatching { replayWatermarkStoreField.record(merged) } }
+    }
+
+    /**
+     * Legacy `session.events.since` catch-up for pre-authority gateways:
+     * one probe per watermarked session, `last_seen` alias (the authority
+     * accepts it), and `replay_epoch` ONLY when an epoch is held (the legacy
+     * method rejects unknown keys).
+     */
+    private suspend fun replayViaLegacyEventsSince(
+        connection: CompletableDeferred<Unit>,
+        stored: List<GatewayReplayWatermark>,
+    ) {
+        for (entry in stored) {
+            val current = replayWatermarks[entry.key] ?: entry
+            val params = buildJsonObject {
+                put("session_id", entry.sessionId)
+                put("last_seen", current.lastSeq)
+                current.epoch?.takeIf { it.isNotBlank() }?.let { put("replay_epoch", it) }
+            }
+            val window = rpc(
+                method = "session.events.since",
+                params = params,
+                expectedConnection = connection,
+            ).getOrNull() ?: continue
+            // Legacy windows carry no per-session open_requests; the
+            // top-level result may. Fold it for the live session.
+            if (entry.sessionId == liveSessionId) applyHelloOpenRequests(window)
+            applyReplayWindow(entry = entry, window = window, connection = connection)
+        }
+    }
+
+    private fun sendClientCapabilities() {
+        webSocket?.send(buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", rpcId.getAndIncrement())
+            put("method", "client.capabilities")
+            put("params", buildJsonObject { put("server_requests", true) })
+        }.toString())
+    }
+
+    /** Fired for a session whose replay window demands authoritative resync. */
+    @Volatile
+    var onSnapshotRequiredSession: ((storedSessionId: String) -> Unit)? = null
 
     private fun handleEvent(
         type: String,
@@ -4649,12 +4978,45 @@ class GatewayChatClient(
             if (!ready.isCompleted) {
                 // Enqueue before releasing readiness: create/resume must never outrun this advertisement.
                 // No acknowledgement is needed; legacy gateways may return method-not-found.
-                webSocket?.send(buildJsonObject {
-                    put("jsonrpc", "2.0")
-                    put("id", rpcId.getAndIncrement())
-                    put("method", "client.capabilities")
-                    put("params", buildJsonObject { put("server_requests", true) })
-                }.toString())
+                if (payload?.booleanField("resumed_handshake") == true) {
+                    // Phase E: the authority serves client.hello — run the
+                    // folded handshake from the pre-loaded in-memory mirror
+                    // (the durable store is refreshed first; the mirror is
+                    // what makes the hello frame assemblable synchronously).
+                    // The hello params carry
+                    // `{capabilities:{server_requests:true}}` inline, and the
+                    // no-hello path keeps the old synchronous send in the
+                    // `else` below. Hello failure still sends capabilities
+                    // from inside performGatewayHello.
+                    //
+                    // The folded hello's replay dispatch must observe the
+                    // same ordering as that old synchronous send: park the
+                    // live route until the handshake settles (handleFrame
+                    // buffers event frames in [replayHoldBuffer]; the launch
+                    // below drains them right after [performGatewayHello]).
+                    // Without the park, a resume issued right after
+                    // ready.complete can bind the live session first and the
+                    // replayed window then lands on a turn that has not yet
+                    // been admitted as unsolicited.
+                    val backend = replayBackendKey()
+                    val stored = replayWatermarks.values
+                        .filter { it.backendKey == backend }
+                        .sortedBy(GatewayReplayWatermark::updatedAt)
+                    synchronized(replayHoldLock) {
+                        replayHoldConnection = ready
+                        replayHoldBuffer.clear()
+                    }
+                    scope.launch {
+                        val fresh = loadReplayWatermarks()
+                        try {
+                            performGatewayHello(ready, fresh.ifEmpty { stored })
+                        } finally {
+                            drainReplayHold(ready)
+                        }
+                    }
+                } else {
+                    sendClientCapabilities()
+                }
             }
             // Phase D late-connect seed: a free-tier challenge raised while
             // this socket was down is re-reported on `free_tier.status`.
