@@ -404,6 +404,18 @@ class GatewayChatClient(
     val serverTodoState: StateFlow<GatewayTodoState?> = _serverTodoState.asStateFlow()
 
     /**
+     * Latest owner-published queue snapshot (`pending` + `queue_held`) for the
+     * bound session. Updated on every session result / `session.info` that
+     * carries the fields; null until a snapshot with either field arrives.
+     * Phase-B server-queue capability is derived from it (see
+     * [GatewayQueueSnapshot.serverQueueSupported]); it is cleared on session
+     * clear so one session's queue never paints over another's.
+     */
+    private val _serverQueueSnapshot = MutableStateFlow<GatewayQueueSnapshot?>(null)
+    val serverQueueSnapshot: StateFlow<GatewayQueueSnapshot?> = _serverQueueSnapshot.asStateFlow()
+    private val serverQueueSeq = AtomicLong(0)
+
+    /**
      * Exact model-callable tool names from upstream `session.info.tools` for
      * the selected live session/profile. Null means the gateway has not
      * supplied a catalog; an empty set means it authoritatively supplied none.
@@ -771,6 +783,12 @@ class GatewayChatClient(
         onSurvivorUserRowIds: (List<Long?>) -> Unit = { },
         onTransportAccepted: () -> Unit = { },
         onAttachmentFailure: ((String) -> Unit)? = null,
+        /**
+         * Stable prompt identity bound as both `submission_id` and `input_id`.
+         * Callers that retry the same send MUST reuse the same value so the
+         * authority deduplicates instead of admitting a second copy.
+         */
+        submissionId: String = UUID.randomUUID().toString(),
         onPreflightFailure: (reason: String) -> Unit,
     ): ActiveTurnHandle {
         val turn = GatewayTurn(
@@ -848,7 +866,8 @@ class GatewayChatClient(
                     buildJsonObject {
                         put("session_id", liveSessionId ?: error("no live session"))
                         put("text", submittedText)
-                        put("submission_id", UUID.randomUUID().toString())
+                        put("submission_id", submissionId)
+                        put("input_id", submissionId)
                         if (queuedFollowUp) put("queued", true)
                     },
                     // Long-running RPC, not a generic 15s ack — see the
@@ -900,6 +919,21 @@ class GatewayChatClient(
                     )
                 }
                 turn.markTransportAccepted()
+                // Hermes 1.0 submit receipt: an `AdmissionStatus` (started for a
+                // first send, queued for `queued:true` follow-ups) or the
+                // `{voice_stopped:true}` refusal shape. Surface the admission
+                // so queued follow-ups can bind their server handle; a voice
+                // stop means nothing was admitted — fail the turn cleanly.
+                val submitResult = submitted.getOrNull()
+                if (submitResult?.booleanField("voice_stopped") == true) {
+                    cleanupStagedAttachments(stagedImagePaths)
+                    turn.tracer.done("voice-stopped")
+                    turn.callbacks.onSubmitRejected("Voice input stopped the submission.")
+                    return@launch
+                }
+                GatewayEventMapper.parseAdmissionStatus(submitResult)?.let { admission ->
+                    turn.callbacks.onAdmission(admission)
+                }
                 (submitted.getOrNull()?.get("survivor_user_row_ids") as? JsonArray)?.let { raw ->
                     val rebound = raw.map { element ->
                         (element as? JsonPrimitive)?.longOrNull
@@ -956,6 +990,7 @@ class GatewayChatClient(
         readyLiveSessions.clear()
         cancelledTurnDrain = null
         _serverTools.value = null
+        _serverQueueSnapshot.value = null
     }
 
     /**
@@ -1573,10 +1608,29 @@ class GatewayChatClient(
                     recoverable = value.booleanField("recoverable") == true,
                 )
             }
+            val pendingAdmissions = GatewayEventMapper.parseQueueSnapshot(
+                response,
+                seq = 0L,
+            )?.pending.orEmpty()
+            val queuedHeld = (response["queue_held"] as? JsonPrimitive)?.booleanOrNull
             val queued = (response["queued"] as? JsonObject)?.let { value ->
+                // Legacy single-`user` shape stays the provider's trigger; the
+                // full pending list rides along for Phase-B reconciliation.
                 value.stringField("user")
                     ?.takeIf { it.isNotBlank() }
-                    ?.let(::GatewayQueuedTurn)
+                    ?.let { user ->
+                        GatewayQueuedTurn(
+                            user = user,
+                            pending = pendingAdmissions,
+                            queueHeld = queuedHeld,
+                        )
+                    }
+            } ?: pendingAdmissions.firstOrNull()?.let { first ->
+                GatewayQueuedTurn(
+                    user = first.text,
+                    pending = pendingAdmissions,
+                    queueHeld = queuedHeld,
+                )
             }
             val running = response.booleanField("running") == true || inflight?.streaming == true
             val autoContinue = (response["auto_continue"] as? JsonObject)?.let { value ->
@@ -1676,6 +1730,8 @@ class GatewayChatClient(
                 queued = queued,
                 autoContinue = autoContinue,
                 todoState = _serverTodoState.value,
+                pending = pendingAdmissions,
+                queueHeld = queuedHeld,
                 handle = (if (boundTurn?.ended == true) activeTurn else boundTurn)
                     ?.takeUnless { it.ended },
             )
@@ -3684,6 +3740,7 @@ class GatewayChatClient(
         _serverTodoState.value = GatewayEventMapper.parseTodoState(
             result["todo_state"] as? JsonObject,
         )
+        applyQueueSnapshot(result)
         // Hermes 1.0 CanonicalSnapshot carries execution_generation at top level
         // and per pending prompt; capture it for generation-fenced controls.
         (result["execution_generation"] as? JsonPrimitive)?.intOrNull?.let { executionGeneration = it }
@@ -3691,6 +3748,130 @@ class GatewayChatClient(
             ((el as? JsonObject)?.get("execution_generation") as? JsonPrimitive)?.intOrNull?.let { executionGeneration = it }
         }
         (result["info"] as? JsonObject)?.let { applySessionInfo(it) }
+    }
+
+    /**
+     * Publish the owner queue snapshot carried by a session result
+     * (`pending` + `queue_held`, Hermes 1.0 `CanonicalSnapshot`). Results
+     * without either key (legacy owners) leave the previous snapshot intact.
+     */
+    private fun applyQueueSnapshot(result: JsonObject) {
+        val snapshot = GatewayEventMapper.parseQueueSnapshot(
+            result,
+            seq = serverQueueSeq.incrementAndGet(),
+        ) ?: return
+        _serverQueueSnapshot.value = snapshot
+    }
+
+    // --- Hermes 1.0 server-side admission queue (Phase B) ---
+    // All verbs address the live session by `admission_id`; the owner is the
+    // authority on FIFO order, and these calls surface its refusal reasons
+    // verbatim (admission_started / queue_full / not_found / …) to the caller.
+
+    /** Cancel one admission: queued rows retire, a started row is interrupted. */
+    suspend fun cancelAdmission(admissionId: String): Result<GatewayAdmissionStatus?> {
+        val sid = liveSessionId ?: return Result.failure(
+            GatewayRpcException("no live session for prompt.cancel"),
+        )
+        return rpc(
+            "prompt.cancel",
+            buildJsonObject {
+                put("session_id", sid)
+                put("admission_id", admissionId)
+            },
+        ).map { GatewayEventMapper.parseAdmissionStatus(it) }
+    }
+
+    /** Transfer one queued row into the running turn (it stays listed, `steering=true`). */
+    suspend fun steerQueued(admissionId: String): Result<GatewayAdmissionStatus?> {
+        val sid = liveSessionId ?: return Result.failure(
+            GatewayRpcException("no live session for prompt.steer_queued"),
+        )
+        return rpc(
+            "prompt.steer_queued",
+            buildJsonObject {
+                put("session_id", sid)
+                put("admission_id", admissionId)
+            },
+        ).map { GatewayEventMapper.parseAdmissionStatus(it) }
+    }
+
+    /**
+     * Replace a queued row: the owner cancels the original admission and
+     * admits [text] as a NEW admission at the FIFO tail under [newSubmissionId].
+     * The returned receipt carries the new `admission_id` — callers must move
+     * the local row to the tail, never edit it in place.
+     */
+    suspend fun replaceQueued(
+        admissionId: String,
+        newSubmissionId: String,
+        text: String,
+    ): Result<GatewayAdmissionStatus?> {
+        val sid = liveSessionId ?: return Result.failure(
+            GatewayRpcException("no live session for prompt.replace_queued"),
+        )
+        return rpc(
+            "prompt.replace_queued",
+            buildJsonObject {
+                put("session_id", sid)
+                put("admission_id", admissionId)
+                put("submission_id", newSubmissionId)
+                put("text", text)
+            },
+        ).map { GatewayEventMapper.parseAdmissionStatus(it) }
+    }
+
+    /**
+     * Receipt check for one admission (Hermes 1.0 `prompt.receipt`). Used to
+     * reconcile local orphans after resume — never re-sends the prompt.
+     */
+    suspend fun admissionReceipt(
+        admissionId: String,
+        includeResult: Boolean = false,
+    ): Result<GatewayAdmissionStatus?> {
+        val sid = liveSessionId ?: return Result.failure(
+            GatewayRpcException("no live session for prompt.receipt"),
+        )
+        return rpc(
+            "prompt.receipt",
+            buildJsonObject {
+                put("session_id", sid)
+                put("admission_id", admissionId)
+                if (includeResult) put("include_result", true)
+            },
+        ).map { GatewayEventMapper.parseAdmissionStatus(it) }
+    }
+
+    /** Release input a Stop held (`session.interrupt hold_queue`). No-op owner-side when nothing is held. */
+    suspend fun resumeQueue(): Result<Unit> {
+        val sid = liveSessionId ?: return Result.failure(
+            GatewayRpcException("no live session for prompt.resume_queue"),
+        )
+        return rpc(
+            "prompt.resume_queue",
+            buildJsonObject { put("session_id", sid) },
+        ).map { }
+    }
+
+    /**
+     * Acknowledge a turn the owner lost across a restart (`prompt.resolve_unknown`):
+     * the owner only resumes FIFO once the client confirms; it never requeues.
+     */
+    suspend fun resolveUnknownAdmission(
+        admissionId: String,
+        generation: Int,
+    ): Result<GatewayAdmissionStatus?> {
+        val sid = liveSessionId ?: return Result.failure(
+            GatewayRpcException("no live session for prompt.resolve_unknown"),
+        )
+        return rpc(
+            "prompt.resolve_unknown",
+            buildJsonObject {
+                put("session_id", sid)
+                put("admission_id", admissionId)
+                put("execution_generation", generation)
+            },
+        ).map { GatewayEventMapper.parseAdmissionStatus(it) }
     }
 
     /**
@@ -5427,6 +5608,12 @@ class GatewayChatClient(
                 rpc("session.interrupt", buildJsonObject {
                     put("session_id", sid)
                     executionGeneration?.let { put("execution_generation", it) }
+                    // Hermes 1.0 Stop-hold: only send `hold_queue` when the owner
+                    // advertised `queue_held` — null means the field (and verb)
+                    // does not exist there and must never be sent.
+                    if (_serverQueueSnapshot.value?.queueHeld != null) {
+                        put("hold_queue", true)
+                    }
                 })
             }
         }
@@ -5601,6 +5788,9 @@ class GatewayChatClient(
         },
         onSubmitRejected = { message ->
             dispatchIfCurrent(stillCurrent) { callbacks.onSubmitRejected(message) }
+        },
+        onAdmission = { admission ->
+            dispatchIfCurrent(stillCurrent) { callbacks.onAdmission(admission) }
         },
     )
 

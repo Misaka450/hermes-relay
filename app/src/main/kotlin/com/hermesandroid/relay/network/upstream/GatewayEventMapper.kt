@@ -891,6 +891,79 @@ class GatewayEventMapper(
             return GatewayTodoState(todos = todos, revision = revision)
         }
 
+        /**
+         * Flat `AdmissionStatus` (contracts/canonical.py): admission fields sit
+         * at the top level of the wire object, with the owning profile nested
+         * under `ref`. Returns null without an `admission_id` + `status`.
+         */
+        fun parseAdmissionStatus(payload: JsonObject?): GatewayAdmissionStatus? {
+            if (payload == null) return null
+            val admissionId = payload.string("admission_id")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val status = payload.string("status")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val profileId = (payload["ref"] as? JsonObject)?.string("profile_id")
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            return GatewayAdmissionStatus(
+                admissionId = admissionId,
+                status = status,
+                sequence = payload.int("sequence"),
+                outcome = payload.string("outcome")?.trim()?.takeIf { it.isNotEmpty() },
+                authorityEpoch = payload.int("authority_epoch"),
+                executionGeneration = payload.int("execution_generation"),
+                profileId = profileId,
+            )
+        }
+
+        /**
+         * One `CanonicalPendingAdmission` row: an [GatewayAdmissionStatus] plus
+         * `input_id`/`text`/`controls`/`steering`/`client`/`automation`/
+         * `display_kind`. `controls` stays null when the key is absent (owner
+         * predates the queued verbs) — the Phase-B gate depends on that.
+         */
+        fun parsePendingAdmission(payload: JsonObject?): GatewayPendingAdmission? {
+            val status = parseAdmissionStatus(payload ?: return null) ?: return null
+            val controls = payload["controls"]?.let { raw ->
+                (raw as? JsonArray)?.mapNotNull { el ->
+                    (el as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+                        ?.takeIf { it.isNotEmpty() }
+                }?.distinct().orEmpty()
+            }
+            val clientLabel = (payload["client"] as? JsonObject)?.string("name")
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            return GatewayPendingAdmission(
+                admissionStatus = status,
+                inputId = payload.string("input_id")?.trim()?.takeIf { it.isNotEmpty() },
+                text = payload.string("text").orEmpty(),
+                controls = controls,
+                steering = payload.boolean("steering") == true,
+                clientLabel = clientLabel,
+                automation = payload.boolean("automation") == true,
+                hidden = payload.string("display_kind") == "hidden",
+            )
+        }
+
+        /**
+         * `pending` + `queue_held` from a `CanonicalSnapshot`-shaped result.
+         * Null when neither key is present (legacy owners) so callers keep the
+         * previous snapshot instead of wiping the server-queue capability.
+         */
+        fun parseQueueSnapshot(
+            payload: JsonObject?,
+            seq: Long,
+        ): GatewayQueueSnapshot? {
+            if (payload == null) return null
+            val hasPending = payload.containsKey("pending")
+            val hasHeld = payload.containsKey("queue_held")
+            if (!hasPending && !hasHeld) return null
+            val pending = (payload["pending"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonObject)?.let(::parsePendingAdmission) }
+                .orEmpty()
+            // queue_held is bool|null: absent/null = owner predates the hold.
+            val queueHeld = (payload["queue_held"] as? JsonPrimitive)?.booleanOrNull
+            return GatewayQueueSnapshot(pending = pending, queueHeld = queueHeld, seq = seq)
+        }
+
         private fun parseTodoItem(item: JsonObject): GatewayTodo? {
             val text = item.string("text")?.takeIf { it.isNotBlank() }
                 ?: item.string("content")?.takeIf { it.isNotBlank() }

@@ -58,6 +58,10 @@ data class ChatQueuedMessageCheckpoint(
     val interfaceContextPrompt: String? = null,
     /** Attachment bytes are intentionally not copied into Preferences DataStore. */
     val hadAttachments: Boolean = false,
+    /** Hermes 1.0 admission receipt id, when this item was admitted server-side. */
+    val admissionId: String? = null,
+    /** Stable submission id bound at submit (retry-safe identity on the gateway). */
+    val submissionId: String? = null,
 )
 
 @Serializable

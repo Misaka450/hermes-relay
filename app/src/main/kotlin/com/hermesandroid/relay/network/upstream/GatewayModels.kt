@@ -138,9 +138,76 @@ data class GatewayInflightTurn(
     val recoverable: Boolean = false,
 )
 
+/**
+ * Admission receipt (`AdmissionStatus`, contracts/canonical.py): the handle
+ * the Hermes 1.0 authority returns for every submitted prompt, accepted or
+ * merely queued behind a running turn. [admissionId] is the stable identity
+ * of one submission; cancelling / steering / replacing / receipt-checking a
+ * queued prompt all address it, never the text.
+ */
+data class GatewayAdmissionStatus(
+    val admissionId: String,
+    /** `queued` | `started` | `unknown` | `terminal`. */
+    val status: String,
+    /** FIFO position among admissions of this session, when the owner sends one. */
+    val sequence: Int? = null,
+    /** Terminal outcome (`cancelled`/`steered`/`interrupted`/…); null while live. */
+    val outcome: String? = null,
+    val authorityEpoch: Int? = null,
+    val executionGeneration: Int? = null,
+    /** Owning profile id from the canonical ref, when present. */
+    val profileId: String? = null,
+)
+
+/**
+ * One pending (queued) admission as published by the owner (`CanonicalPendingAdmission`):
+ * an [GatewayAdmissionStatus] plus the submitted text and the control verbs this
+ * owner serves for the row. [controls] is null on owners that predate the queued
+ * verbs — clients must then fall back to local queue behaviour; `steer`/`replace`
+ * presence is the Phase-B capability gate together with `queue_held`.
+ */
+data class GatewayPendingAdmission(
+    val admissionStatus: GatewayAdmissionStatus,
+    /** The request id the submitter bound (`input_id`; equals `submission_id` for our sends). */
+    val inputId: String? = null,
+    val text: String = "",
+    /** Subset of `steer`/`replace`; null when the owner predates queued controls. */
+    val controls: List<String>? = null,
+    /** True while this row is in transfer into the running turn via `prompt.steer_queued`. */
+    val steering: Boolean = false,
+    /** Announced submitting client label (attribution only), when sent. */
+    val clientLabel: String? = null,
+    val automation: Boolean = false,
+    /** `hidden` rows are model-facing only and never render as user bubbles. */
+    val hidden: Boolean = false,
+) {
+    val admissionId: String get() = admissionStatus.admissionId
+    val status: String get() = admissionStatus.status
+}
+
+/**
+ * Latest owner-published queue snapshot for the bound session
+ * (`CanonicalSnapshot.pending` + `queue_held`). [queueHeld] is
+ * null on owners predating the hold; clients must NOT send `hold_queue`
+ * then. [seq] is a local monotonic stamp so collectors can tell successive
+ * publications apart even when the content is unchanged.
+ */
+data class GatewayQueueSnapshot(
+    val pending: List<GatewayPendingAdmission> = emptyList(),
+    val queueHeld: Boolean? = null,
+    val seq: Long = 0L,
+) {
+    /** Phase-B gate: queued control verbs advertised, or the hold field present. */
+    val serverQueueSupported: Boolean
+        get() = queueHeld != null || pending.any { !it.controls.isNullOrEmpty() }
+}
+
 /** A next-turn prompt accepted by upstream while the current turn was busy. */
 data class GatewayQueuedTurn(
     val user: String,
+    /** Full pending list (Hermes 1.0); empty on legacy single-`user` snapshots. */
+    val pending: List<GatewayPendingAdmission> = emptyList(),
+    val queueHeld: Boolean? = null,
 )
 
 /** A fresh crash marker caused `session.resume` to schedule one continuation. */
@@ -208,10 +275,18 @@ data class GatewaySessionRecovery(
     val autoContinue: GatewayAutoContinue? = null,
     /** Authoritative todo snapshot attached to the resume payload, when present. */
     val todoState: GatewayTodoState? = null,
+    /** Owner-published pending admissions (Hermes 1.0), when the snapshot carries them. */
+    val pending: List<GatewayPendingAdmission> = emptyList(),
+    /** Stop-held queue flag; null on owners predating the hold. */
+    val queueHeld: Boolean? = null,
 ) {
     /** Whether upstream still owes this client live turn events. */
     val hasPendingWork: Boolean
-        get() = running || queued != null || autoContinue != null
+        get() = running || queued != null || pending.isNotEmpty() || autoContinue != null
+
+    /** Phase-B gate for this snapshot (see [GatewayQueueSnapshot.serverQueueSupported]). */
+    val serverQueueSupported: Boolean
+        get() = queueHeld != null || pending.any { !it.controls.isNullOrEmpty() }
 }
 
 /**
@@ -880,6 +955,8 @@ data class GatewayTurnFailure(
     val billing: GatewayBillingBlock? = null,
     /** Durable-persistence acknowledgement (`persisted_turn`); null when absent. */
     val persistedTurn: GatewayPersistedTurn? = null,
+    /** Server `admission_id` envelope sibling for this turn, when present. */
+    val admissionId: String? = null,
     /** Server flagged this as a partial (incomplete-text) failure. */
     val partial: Boolean? = null,
     /** Turn was interrupted but will resume; the UI shows a paused row, not an error card. */
@@ -1007,6 +1084,13 @@ class GatewayTurnCallbacks(
      * not treat this as a dropped stream or reconcile it from history.
      */
     val onSubmitRejected: (String) -> Unit = onError,
+    /**
+     * `prompt.submit` admitted this turn (Hermes 1.0 `AdmissionStatus` receipt):
+     * carries the stable `admission_id` (+ FIFO status/sequence) so queued
+     * follow-ups can bind their server-side handle at submit time. Default
+     * no-op; the gateway client still wraps it onto the main thread.
+     */
+    val onAdmission: (GatewayAdmissionStatus) -> Unit = { _ -> },
 )
 
 /**

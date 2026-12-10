@@ -108,6 +108,9 @@ import com.hermesandroid.relay.network.upstream.ReasoningEffortIdentity
 import com.hermesandroid.relay.network.upstream.ReasoningEfforts
 import com.hermesandroid.relay.network.upstream.resolveReasoningEffortAvailability
 import com.hermesandroid.relay.network.upstream.GatewayAttachment
+import com.hermesandroid.relay.network.upstream.GatewayAdmissionStatus
+import com.hermesandroid.relay.network.upstream.GatewayPendingAdmission
+import com.hermesandroid.relay.network.upstream.GatewayQueueSnapshot
 import com.hermesandroid.relay.network.upstream.GatewayRpcException
 import com.hermesandroid.relay.network.upstream.GatewayChangeKind
 import com.hermesandroid.relay.network.upstream.GatewayChangeSignal
@@ -1012,6 +1015,23 @@ class ChatViewModel : ViewModel() {
         val ownerRunId: String,
         val attachments: List<Attachment>,
         val interfaceContextPrompt: String?,
+        /**
+         * Hermes 1.0 server admission handle, bound when this text-only item
+         * was submitted `queued:true` (or reconciled from a queue snapshot).
+         * Null while the item exists only locally (gate closed owners, or
+         * attachment items the server queue cannot carry).
+         */
+        val admissionId: String? = null,
+        /**
+         * Stable submission identity generated at enqueue and reused across
+         * retries and checkpoint restores, so the gateway deduplicates a
+         * retried submit instead of admitting a second copy.
+         */
+        val submissionId: String = UUID.randomUUID().toString(),
+        /** Owner-published control verbs for this row (`steer`/`replace`), when known. */
+        val controls: List<String>? = null,
+        /** True while the owner is transferring this row into the running turn. */
+        val steering: Boolean = false,
     )
 
     private val queuedMessageItems = mutableListOf<QueuedMessage>()
@@ -1019,6 +1039,17 @@ class ChatViewModel : ViewModel() {
     private val retainedQueueCheckpoints = mutableMapOf<Pair<String, String>, ChatTurnCheckpoint>()
     private val _queuePaused = MutableStateFlow(false)
     val queuePaused: StateFlow<Boolean> = _queuePaused.asStateFlow()
+
+    /**
+     * Phase-B gate state for the bound gateway session: true once the owner
+     * advertises queued control verbs or `queue_held`. While false every
+     * dispatch below stays on the legacy local-queue path.
+     */
+    private val _serverQueueSupported = MutableStateFlow(false)
+    val serverQueueSupported: StateFlow<Boolean> = _serverQueueSupported.asStateFlow()
+
+    /** Latest owner queue snapshot (pending rows + `queue_held`); drives pause/reconcile. */
+    private var serverQueueSnapshot: GatewayQueueSnapshot? = null
     private val completedQueueOwnerRuns = ConcurrentHashMap.newKeySet<String>()
     private val _queuedMessages = MutableStateFlow<List<String>>(emptyList())
     val queuedMessages: StateFlow<List<String>> = _queuedMessages.asStateFlow()
@@ -4808,6 +4839,15 @@ class ChatViewModel : ViewModel() {
                     applyTodoState(seeded)
                 }
             }
+            launch {
+                // Hermes 1.0 owner queue snapshot (pending admissions +
+                // queue_held): the authority for the Phase-B gate, the
+                // paused banner, and local↔server queue reconciliation.
+                client.serverQueueSnapshot.collect { snapshot ->
+                    if (gatewayClient !== client) return@collect
+                    applyServerQueueSnapshot(snapshot)
+                }
+            }
         }
     }
 
@@ -8430,6 +8470,8 @@ class ChatViewModel : ViewModel() {
                         ownerRunId = item.ownerRunId,
                         interfaceContextPrompt = item.interfaceContextPrompt,
                         hadAttachments = item.attachments.isNotEmpty(),
+                        admissionId = item.admissionId,
+                        submissionId = item.submissionId,
                     )
                 },
             queuePaused = (contextKey to sessionId) in pausedQueueDestinations,
@@ -8459,6 +8501,10 @@ class ChatViewModel : ViewModel() {
                 ownerRunId = droppedOwners[saved.ownerRunId] ?: saved.ownerRunId,
                 attachments = emptyList(),
                 interfaceContextPrompt = saved.interfaceContextPrompt,
+                admissionId = saved.admissionId,
+                // Pre-Phase-B checkpoints carry no submission id: mint one so
+                // the restored row still dedups by input_id on first submit.
+                submissionId = saved.submissionId ?: UUID.randomUUID().toString(),
             )
         }
         if (checkpoint.queueOnly) {
@@ -8660,6 +8706,19 @@ class ChatViewModel : ViewModel() {
         if (checkpoint.queueOnly) {
             retainedQueueCheckpoints[contextKey to sessionId] = checkpoint
             restoreQueuedMessages(checkpoint)
+            // Phase-B: with the compat gate open the restored local rows are
+            // backed by real admissions — reconcile them against the owner's
+            // current pending snapshot once the gateway client is live.
+            val liveClient = client
+            if (liveClient != null) {
+                viewModelScope.launch {
+                    val snapshot = liveClient.serverQueueSnapshot.value
+                    if (snapshot != null) {
+                        applyServerQueueSnapshot(snapshot)
+                        reconcileAdmissionOrphans(liveClient, contextKey to sessionId)
+                    }
+                }
+            }
             return false
         }
         if (activeStream != null) return true
@@ -8748,6 +8807,14 @@ class ChatViewModel : ViewModel() {
                 drainQueue()
                 gatewayProcessController.sessionReady(sessionId)
                 return true
+            }
+            // Phase-B: adopt the owner's pending snapshot from the resume
+            // payload so local rows bind to real admissions (gate state comes
+            // from `queue_held`/row controls, exactly like the live snapshot).
+            recovery?.let {
+                applyServerQueueSnapshot(
+                    GatewayQueueSnapshot(pending = it.pending, queueHeld = it.queueHeld)
+                )
             }
             if (recovery?.hasPendingWork == true && recovery.handle != null) {
                 activeStream = recovery.handle
@@ -9332,7 +9399,107 @@ class ChatViewModel : ViewModel() {
                 it.contextKey == destination.first && it.sessionId == destination.second
             }.map(QueuedMessage::text)
         }
-        _queuePaused.value = _queuedMessages.value.isNotEmpty() && destination in pausedQueueDestinations
+        // Phase-B gate open: the owner's `queue_held` is the pause authority
+        // (it survives our local paused set across restarts); the local set
+        // only governs gate-closed owners.
+        val heldByOwner = _serverQueueSupported.value && serverQueueSnapshot?.queueHeld == true
+        _queuePaused.value = _queuedMessages.value.isNotEmpty() &&
+            (heldByOwner || destination in pausedQueueDestinations)
+    }
+
+    /**
+     * Apply the latest owner queue snapshot. Gate state and `queue_held` come
+     * straight from the owner; local items are reconciled by identity:
+     * snapshot rows bind `admissionId`/`controls`/`steering` onto the matching
+     * local items (`input_id` == our stable `submissionId`), and local items
+     * the owner no longer lists lose their admission handle (they already ran
+     * or were cancelled elsewhere — the row itself stays local-only).
+     */
+    private fun applyServerQueueSnapshot(snapshot: GatewayQueueSnapshot?) {
+        serverQueueSnapshot = snapshot
+        _serverQueueSupported.value =
+            snapshot?.serverQueueSupported == true && streamingEndpoint == "gateway"
+        val pending = snapshot?.pending.orEmpty()
+        if (pending.isNotEmpty() || snapshot != null) {
+            val byInputId = pending.mapNotNull { row ->
+                row.inputId?.let { it to row }
+            }.toMap()
+            queuedMessageItems.replaceAll { item ->
+                val row = byInputId[item.submissionId]
+                if (row == null) {
+                    if (item.admissionId == null) item else item.copy(admissionId = null, controls = null, steering = false)
+                } else {
+                    item.copy(
+                        admissionId = row.admissionId,
+                        controls = row.controls,
+                        steering = row.steering,
+                    )
+                }
+            }
+        }
+        publishQueuedMessages()
+    }
+
+    /**
+     * True when [item] may be dispatched through the Hermes 1.0 server queue:
+     * gate open on a gateway transport and the item carries no attachments
+     * (the server admission carries plain text only in Phase B).
+     */
+    /**
+     * True when the owner refused a queue RPC with `not_found` — the admission
+     * is already gone (ran or cancelled elsewhere), so the local row is stale.
+     * Mirrors the client's own method-not-found classification.
+     */
+    private fun Throwable.isServerQueueNotFound(): Boolean {
+        if ((this as? GatewayRpcException)?.code == -32601) return true
+        val message = message ?: return false
+        return message.contains("not_found", ignoreCase = true)
+    }
+
+    /**
+     * Bind a submit receipt to its local queue row. Called from the drain
+     * path's `onAdmission` and from snapshot reconciliation; no-op when the
+     * row already drained or the receipt belongs to another destination.
+     */
+    private fun bindAdmissionToQueuedMessage(messageId: String, admission: GatewayAdmissionStatus) {
+        val index = queuedMessageItems.indexOfFirst { it.id == messageId }
+        if (index < 0) return
+        queuedMessageItems[index] = queuedMessageItems[index].copy(
+            admissionId = admission.admissionId,
+        )
+        persistQueueChanges()
+    }
+
+    /**
+     * Resume-time orphan reconciliation: an item carrying an `admissionId`
+     * that the owner's current snapshot no longer lists may have run (or been
+     * cancelled) while we were away. Ask the owner once via `prompt.receipt`;
+     * a `not_found` (or terminal) answer drops the local row + notice —
+     * never re-send, never risk a duplicate (宁丢勿双发).
+     */
+    private suspend fun reconcileAdmissionOrphans(client: GatewayChatClient, destination: Pair<String, String>) {
+        val orphans = queuedMessageItems.filter {
+            it.contextKey == destination.first &&
+                it.sessionId == destination.second &&
+                it.admissionId != null &&
+                serverQueueSnapshot?.pending?.none { row -> row.admissionId == it.admissionId } != false
+        }
+        for (item in orphans) {
+            val admissionId = item.admissionId ?: continue
+            val result = client.admissionReceipt(admissionId)
+            val error = result.exceptionOrNull()
+            // `not_found` means the owner no longer knows the admission — it
+            // ran (or was cancelled) while we were away. Drop, never re-send.
+            val receipt = result.getOrNull()
+            if ((error != null && error.isServerQueueNotFound()) ||
+                receipt?.status == "terminal" || receipt?.status == "unknown"
+            ) {
+                removeQueuedItem(item)
+                _transientNotice.tryEmit(
+                    "A queued message is no longer pending on Hermes and was dropped.",
+                )
+            }
+        }
     }
 
     private fun persistQueueChanges() {
@@ -9351,6 +9518,8 @@ class ChatViewModel : ViewModel() {
                     ownerRunId = item.ownerRunId,
                     interfaceContextPrompt = item.interfaceContextPrompt,
                     hadAttachments = item.attachments.isNotEmpty(),
+                    admissionId = item.admissionId,
+                    submissionId = item.submissionId,
                 )
             },
             updatedAt = System.currentTimeMillis(),
@@ -9391,6 +9560,7 @@ class ChatViewModel : ViewModel() {
                 ChatQueuedMessageCheckpoint(
                     item.id, item.text.take(MAX_CHECKPOINT_TEXT_CHARS), item.transport,
                     item.ownerRunId, item.interfaceContextPrompt, item.attachments.isNotEmpty(),
+                    item.admissionId, item.submissionId,
                 )
             },
             queuePaused = destination in pausedQueueDestinations,
@@ -9404,6 +9574,13 @@ class ChatViewModel : ViewModel() {
     fun resumeQueue() {
         val destination = currentQueueDestination() ?: return
         val first = queuedMessageItems.firstOrNull { it.contextKey to it.sessionId == destination } ?: return
+        // Phase-B gate open: the owner holds the FIFO (`queue_held`) — release
+        // it server-side; local admitted rows then run without a drain submit.
+        if (_serverQueueSupported.value && gatewayClient != null) {
+            viewModelScope.launch {
+                gatewayClient?.resumeQueue()
+            }
+        }
         if (activeStream != null) {
             val owner = activeQueueOwnerRunId ?: return
             val index = queuedMessageItems.indexOf(first)
@@ -9456,6 +9633,24 @@ class ChatViewModel : ViewModel() {
 
     fun clearQueue() {
         val destination = currentQueueDestination() ?: return
+        // Phase-B: cancel each admitted row server-side first (started rows
+        // are refused by the owner and stay local — they are executing).
+        val admitted = queuedMessageItems.filter {
+            it.contextKey == destination.first && it.sessionId == destination.second && it.admissionId != null
+        }
+        val gateway = gatewayClient
+        if (admitted.isNotEmpty() && gateway != null && _serverQueueSupported.value) {
+            viewModelScope.launch {
+                for (item in admitted) {
+                    val admissionId = item.admissionId ?: continue
+                    val result = gateway.cancelAdmission(admissionId)
+                    val error = result.exceptionOrNull()
+                    if (error != null && !error.isServerQueueNotFound()) {
+                        _transientNotice.tryEmit("Hermes refused to cancel a queued message: ${error.message ?: "cancel failed"}")
+                    }
+                }
+            }
+        }
         removeQueuedMessagesFor(destination.first, destination.second)
         pausedQueueDestinations -= destination
         publishQueuedMessages()
@@ -9469,7 +9664,60 @@ class ChatViewModel : ViewModel() {
             it.contextKey == destination.first && it.sessionId == destination.second
         }
         val item = visible.getOrNull(index) ?: return
+        // Phase-B gate: an admitted row must retire on the owner too. The
+        // owner's `admission_started` refusal keeps the local row (it is
+        // executing now); the snapshot refresh brings controls up to date.
+        val admissionId = item.admissionId
+        val gateway = gatewayClient
+        if (admissionId != null && gateway != null && _serverQueueSupported.value) {
+            viewModelScope.launch {
+                val result = gateway.cancelAdmission(admissionId)
+                val error = result.exceptionOrNull()
+                when {
+                    error == null || error.isServerQueueNotFound() -> {
+                        if (queuedMessageItems.any { it.id == item.id }) removeQueuedItem(item)
+                    }
+                    error.message?.contains("admission_started", ignoreCase = true) == true -> {
+                        _transientNotice.tryEmit("That message has already started on Hermes, so it cannot be removed from the queue.")
+                    }
+                    else -> {
+                        _transientNotice.tryEmit("Hermes refused to cancel that queued message: ${error.message ?: "cancel failed"}")
+                    }
+                }
+            }
+            return
+        }
         removeQueuedItem(item)
+    }
+
+    /**
+     * Phase-B `steer` control: hand one admitted queued row to the running
+     * turn now (it stays listed server-side with `steering=true` until the
+     * turn picks it up). Only offered when the row's advertised controls
+     * contain `steer` and a turn is actually running; otherwise falls back
+     * to the local behaviour (no-op + notice, the row runs after the turn).
+     */
+    fun steerQueuedAt(index: Int) {
+        val destination = currentQueueDestination() ?: return
+        val item = queuedMessageItems.filter {
+            it.contextKey == destination.first && it.sessionId == destination.second
+        }.getOrNull(index) ?: return
+        val admissionId = item.admissionId
+        val gateway = gatewayClient
+        val canSteer = _serverQueueSupported.value && gateway != null &&
+            item.controls?.contains("steer") == true &&
+            admissionId != null && activeStream != null
+        if (!canSteer) {
+            _transientNotice.tryEmit("That message will run after the current turn finishes.")
+            return
+        }
+        viewModelScope.launch {
+            val result = gateway.steerQueued(admissionId)
+            val error = result.exceptionOrNull()
+            if (error != null && !error.isServerQueueNotFound()) {
+                _transientNotice.tryEmit("Hermes refused to steer that message: ${error.message ?: "steer failed"}")
+            }
+        }
     }
 
     /**
@@ -9485,6 +9733,19 @@ class ChatViewModel : ViewModel() {
         val item = queuedMessageItems.filter {
             it.contextKey == destination.first && it.sessionId == destination.second
         }.getOrNull(index) ?: return null
+        // Phase-B `replace` control: the owner cancels the original admission
+        // and admits the edited text as a NEW admission at the FIFO tail. Our
+        // composer flow pulls the text back for editing, so the server row
+        // must be cancelled now — otherwise the stale text would still run.
+        // The re-send on composer submit admits fresh at the tail (same FIFO
+        // position the replace would have produced).
+        val admissionId = item.admissionId
+        val gateway = gatewayClient
+        if (admissionId != null && gateway != null && _serverQueueSupported.value) {
+            viewModelScope.launch {
+                gateway.cancelAdmission(admissionId)
+            }
+        }
         removeQueuedItem(item)
         _pendingAttachments.value = item.attachments
         nextInterfaceContextPrompt = item.interfaceContextPrompt
@@ -9500,6 +9761,21 @@ class ChatViewModel : ViewModel() {
         if (activeStream != null || streamRecovery != null) return
         val destination = currentQueueDestination() ?: return
         if (destination in pausedQueueDestinations) return
+        // Phase-B gate: an already-admitted row is owned by the server FIFO —
+        // the owner runs it when the running turn finishes, so the local
+        // drain must not re-submit it (宁丢勿双发). The row retires locally
+        // when the owner's snapshot no longer lists it.
+        if (_serverQueueSupported.value) {
+            val admitted = queuedMessageItems.firstOrNull {
+                it.contextKey == destination.first &&
+                    it.sessionId == destination.second &&
+                    it.admissionId != null
+            }
+            if (admitted != null) {
+                publishQueuedMessages()
+                return
+            }
+        }
         val next = queuedMessageItems.firstOrNull {
             it.contextKey == destination.first &&
                 it.sessionId == destination.second &&
@@ -9647,6 +9923,7 @@ class ChatViewModel : ViewModel() {
                 explicitGatewayAttachments,
                 explicitOnTransportAccepted,
                 explicitOnTransportFailed,
+                queuedMessage?.submissionId,
             )
         } else if (sessionId != null) {
             startStream(
@@ -9663,6 +9940,7 @@ class ChatViewModel : ViewModel() {
                 explicitGatewayAttachments,
                 explicitOnTransportAccepted,
                 explicitOnTransportFailed,
+                queuedMessage?.submissionId,
             )
         } else {
             if (client == null) {
@@ -9707,6 +9985,7 @@ class ChatViewModel : ViewModel() {
                             explicitGatewayAttachments,
                             explicitOnTransportAccepted,
                             explicitOnTransportFailed,
+                            queuedMessage?.submissionId,
                         )
 
                         // Auto-title: use first ~50 chars of user message
@@ -10572,6 +10851,11 @@ class ChatViewModel : ViewModel() {
         gatewayOnlyAttachments: List<Attachment> = emptyList(),
         onTransportAccepted: () -> Unit = { },
         onTransportFailed: (String) -> Unit = { },
+        // Phase-B: stable client-generated id for the server admission. Calls
+        // it from the queue drain pass the queued row's `submissionId` so the
+        // owner's pending list reconciles by `input_id`; fresh turns mint
+        // their own (null here → sendTurn generates).
+        submissionId: String? = null,
     ) {
         val transportAccepted = AtomicBoolean(false)
         val transportFailed = AtomicBoolean(false)
@@ -11396,6 +11680,7 @@ class ChatViewModel : ViewModel() {
                 gateway.sendTurn(
                     sessionId = handler.currentSessionId.value,
                     text = message,
+                    submissionId = submissionId ?: UUID.randomUUID().toString(),
                     newSessionTitle = if (isNewSession) autoTitle else null,
                     callbacks = GatewayTurnCallbacks(
                         onSessionId = { sid ->
@@ -11522,6 +11807,13 @@ class ChatViewModel : ViewModel() {
             onNoticeShow = ::showGatewayNotice,
                         onTodoUpdated = { state -> applyTodoState(state) },
                         onNoticeClear = ::clearGatewayNotice,
+                        // Phase-B: the owner admitted this turn (queued follow-up);
+                        // bind the admission id onto the still-pending local row
+                        // (keyed by the user message id) so cancel/replace/steer
+                        // can address it server-side.
+                        onAdmission = { admission ->
+                            bindAdmissionToQueuedMessage(userMessageId, admission)
+                        },
                     ),
                     attachments = (attachments.orEmpty() + gatewayOnlyAttachments)
                         .map { it.toGatewayAttachment() },
