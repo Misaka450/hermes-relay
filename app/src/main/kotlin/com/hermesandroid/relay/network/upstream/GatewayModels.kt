@@ -445,6 +445,87 @@ data class GatewayHeartbeatSnapshot(
 }
 
 /**
+ * `free_tier.challenge` payload (`FreeTierChallengePayload`, contracts/
+ * config_free_tier_control.py:181) — also the `challenge` field of a
+ * `free_tier.status` result, which is how a client that connected late
+ * learns about a pending challenge. [required] is false for the account
+ * service's hidden metering probe: the server runs that one itself and the
+ * client must never surface it. [attempt] binds the
+ * `free_tier.challenge_result` report to this exact challenge; [expiresIn]
+ * is relative seconds from arrival.
+ */
+data class GatewayFreeTierChallenge(
+    val url: String,
+    val required: Boolean,
+    val expiresIn: Int,
+    val message: String = "",
+    val attempt: Int = 0,
+)
+
+/**
+ * `free_tier.status` result (contracts/config_free_tier_control.py:194):
+ * the pure-read identity state. Only [challenge] is consumed by the
+ * challenge state machine (late-connect re-report + post-open polls); the
+ * rest rides along for diagnostics.
+ */
+data class GatewayFreeTierStatus(
+    val hasGuest: Boolean = false,
+    val enabled: Boolean = false,
+    val available: Boolean = false,
+    val noticePending: Boolean = false,
+    val model: String = "",
+    val label: String = "",
+    val error: String? = null,
+    val challenge: GatewayFreeTierChallenge? = null,
+)
+
+/**
+ * `billing.step_up.verification` payload (`BillingStepUpVerificationPayload`,
+ * contracts/events.py:632): the device-flow URL + user code for the
+ * `billing:manage` scope step-up started by `billing.step_up`. The client
+ * shows [userCode] and opens [verificationUrl]; the RPC result's `granted`
+ * flag is the authority on whether the elevated scope actually landed.
+ */
+data class GatewayBillingStepUpVerification(
+    val verificationUrl: String,
+    val userCode: String,
+)
+
+/**
+ * Connection-scoped verification signals (Phase D): a browser challenge the
+ * account service is waiting on, or a billing step-up device flow. Both are
+ * profile-global (not session-tagged), so they travel on their own listener
+ * instead of the per-session notice channel.
+ */
+sealed interface GatewayVerificationEvent {
+    data class FreeTierChallenge(val challenge: GatewayFreeTierChallenge) : GatewayVerificationEvent
+    data class BillingStepUp(val verification: GatewayBillingStepUpVerification) : GatewayVerificationEvent
+}
+
+/**
+ * UI state for the shared verification sheet (Phase D). Unlike
+ * [GatewayVerificationEvent] this is a *state*, not an event: it survives
+ * recomposition / rotation and is cleared explicitly when the server clears
+ * the challenge or the user finishes. When both kinds are pending the
+ * free-tier challenge (token exchange is blocked on it) outranks the
+ * billing step-up; the displaced step-up is kept by the ViewModel and
+ * re-surfaced once the challenge clears.
+ */
+sealed interface GatewayVerificationRequest {
+    data class FreeTier(
+        val challenge: GatewayFreeTierChallenge,
+        val receivedAtMs: Long,
+    ) : GatewayVerificationRequest
+
+    data class BillingStepUp(
+        val verification: GatewayBillingStepUpVerification,
+        val requestedAtMs: Long,
+        /** Inline failure line; non-null = the step-up did NOT grant (yet). */
+        val error: String? = null,
+    ) : GatewayVerificationRequest
+}
+
+/**
  * Result of one `session.control` action (`SessionControlResult`): the exact
  * resulting snapshot plus the command's user-visible dispatch envelope
  * (message/output/notice/display may all be absent strings).
@@ -1181,6 +1262,19 @@ class GatewayTurnCallbacks(
      * snapshot, so re-applying is idempotent. Default no-op.
      */
     val onSessionControl: (GatewaySessionControlSnapshot) -> Unit = { _ -> },
+    /**
+     * `free_tier.challenge`: profile-global browser challenge from the
+     * account service (also re-reported through `free_tier.status` polls).
+     * [GatewayFreeTierChallenge.required] == false is the hidden metering
+     * probe — the callback still fires so the client can report it, but no
+     * UI may surface it. Default no-op.
+     */
+    val onFreeTierChallenge: (GatewayFreeTierChallenge) -> Unit = { _ -> },
+    /**
+     * `billing.step_up.verification`: device-flow URL + user code for the
+     * `billing:manage` step-up started by `billing.step_up`. Default no-op.
+     */
+    val onBillingStepUpVerification: (GatewayBillingStepUpVerification) -> Unit = { _ -> },
     /**
      * Mid-turn `session.usage` tick (contracts/events.py `SessionUsagePayload`):
      * the same `usage` object `message.complete` carries, sent after every API

@@ -117,7 +117,11 @@ import com.hermesandroid.relay.network.upstream.GatewayChangeSignal
 import com.hermesandroid.relay.network.upstream.GatewaySessionNoticeEvent
 import com.hermesandroid.relay.network.upstream.GatewayPlanGauge
 import com.hermesandroid.relay.network.upstream.GatewaySideAgentComplete
+import com.hermesandroid.relay.network.upstream.GatewayBillingStepUpVerification
+import com.hermesandroid.relay.network.upstream.GatewayFreeTierChallenge
 import com.hermesandroid.relay.network.upstream.GatewaySessionControlSnapshot
+import com.hermesandroid.relay.network.upstream.GatewayVerificationEvent
+import com.hermesandroid.relay.network.upstream.GatewayVerificationRequest
 import com.hermesandroid.relay.network.upstream.GatewayTodoState
 import com.hermesandroid.relay.network.upstream.GatewayTurnCallbacks
 import com.hermesandroid.relay.network.upstream.GatewayTurnFailure
@@ -361,6 +365,36 @@ internal fun mergeSessionControl(
     if (!incoming.hasAnyControl) return null
     if (current != null && incoming.revision == current.revision) return current
     return incoming
+}
+
+/**
+ * Pure priority merge for the Phase D verification sheet (state, not
+ * event): a required free-tier challenge outranks a billing step-up (the
+ * free-tier token exchange is blocked on it), the displaced step-up is
+ * held in [heldBilling] and re-surfaced when the challenge clears. A
+ * non-required probe never surfaces. Returns the new visible request.
+ */
+internal fun mergeVerificationRequest(
+    current: GatewayVerificationRequest?,
+    heldBilling: GatewayVerificationRequest.BillingStepUp?,
+    incomingChallenge: GatewayFreeTierChallenge?,
+    nowMs: Long,
+): GatewayVerificationRequest? {
+    if (incomingChallenge == null) {
+        // Cleared (server poll / socket down): restore a held step-up.
+        return if (current is GatewayVerificationRequest.FreeTier) heldBilling else current
+    }
+    if (!incomingChallenge.required) return current
+    if (current is GatewayVerificationRequest.FreeTier &&
+        current.challenge.url == incomingChallenge.url &&
+        current.challenge.attempt == incomingChallenge.attempt
+    ) {
+        return current
+    }
+    return GatewayVerificationRequest.FreeTier(
+        challenge = incomingChallenge,
+        receivedAtMs = nowMs,
+    )
 }
 
 /**
@@ -2981,6 +3015,7 @@ class ChatViewModel : ViewModel() {
             previousClient?.setSessionDirectoryInvalidationListener(null)
             previousClient?.setSessionNoticeListener(null)
             previousClient?.setChangeSignalListener(null)
+            previousClient?.setVerificationListener(null)
         }
         gatewayClient = client
         if (changed) {
@@ -3077,6 +3112,9 @@ class ChatViewModel : ViewModel() {
         }
         client?.setChangeSignalListener { signal ->
             if (gatewayClient === client) handleGatewayChangeSignal(signal)
+        }
+        client?.setVerificationListener { event ->
+            if (gatewayClient === client) applyVerificationEvent(event)
         }
         client?.setSessionDirectoryInvalidationListener {
             // Gateway emits this only after durable session state changes. It
@@ -4046,6 +4084,162 @@ class ChatViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Phase D verification sheet state: a pending required free-tier browser
+     * challenge, or a billing step-up device flow. Profile-global (not
+     * session-tagged), so session switches leave it alone; a free-tier
+     * challenge outranks a step-up (the displaced step-up is held in
+     * [pendingBillingStepUp] and re-surfaced when the challenge clears).
+     */
+    private val _verificationRequest = MutableStateFlow<GatewayVerificationRequest?>(null)
+    val verificationRequest: StateFlow<GatewayVerificationRequest?> = _verificationRequest.asStateFlow()
+
+    /** Billing step-up displaced by a free-tier challenge; restored on clear. */
+    @Volatile
+    private var pendingBillingStepUp: GatewayVerificationRequest.BillingStepUp? = null
+
+    /** True while a `billing.step_up` RPC is in flight (sheet shows busy). */
+    private val _billingBusy = MutableStateFlow(false)
+    val billingBusy: StateFlow<Boolean> = _billingBusy.asStateFlow()
+
+    private fun applyVerificationEvent(event: GatewayVerificationEvent) {
+        when (event) {
+            is GatewayVerificationEvent.FreeTierChallenge ->
+                applyFreeTierChallenge(event.challenge)
+            is GatewayVerificationEvent.BillingStepUp ->
+                applyBillingStepUpVerification(event.verification)
+        }
+    }
+
+    /**
+     * Free-tier challenge state from the client's flow / live frame. A
+     * non-required probe never surfaces (the client already reported it
+     * `unsupported`); a required challenge takes the sheet, displacing any
+     * billing step-up into [pendingBillingStepUp]; null (cleared/socket-down)
+     * restores a displaced step-up.
+     */
+    private fun applyFreeTierChallenge(challenge: GatewayFreeTierChallenge?) {
+        if (challenge != null && !challenge.required) return
+        val current = _verificationRequest.value
+        if (challenge != null && current is GatewayVerificationRequest.BillingStepUp) {
+            pendingBillingStepUp = current
+        }
+        val merged = mergeVerificationRequest(
+            current = current,
+            heldBilling = pendingBillingStepUp,
+            incomingChallenge = challenge,
+            nowMs = System.currentTimeMillis(),
+        )
+        _verificationRequest.value = merged
+        if (challenge == null && current is GatewayVerificationRequest.FreeTier) {
+            pendingBillingStepUp = null
+        }
+    }
+
+    private fun applyBillingStepUpVerification(verification: GatewayBillingStepUpVerification) {
+        val request = GatewayVerificationRequest.BillingStepUp(
+            verification = verification,
+            requestedAtMs = System.currentTimeMillis(),
+        )
+        val current = _verificationRequest.value
+        if (current is GatewayVerificationRequest.FreeTier) {
+            // Challenge outranks: hold the step-up until it clears.
+            pendingBillingStepUp = request
+        } else {
+            _verificationRequest.value = request
+        }
+    }
+
+    /**
+     * Start the `billing:manage` device flow for the live profile. The
+     * verification frame arrives via [applyBillingStepUpVerification]; this
+     * call resolves with the `granted` authority:
+     * - granted=true  → clear the sheet, success banner.
+     * - granted=false → server downscoped: keep the sheet, inline error copy.
+     * - failure/timeout → keep the sheet with the raw error inline (the
+     *   verification may still be completable in the browser).
+     * The billing state is re-read first so the A1 gauge is fresh.
+     */
+    fun startBillingStepUp() {
+        val gateway = gatewayClient ?: return
+        if (_billingBusy.value) return
+        _billingBusy.value = true
+        viewModelScope.launch {
+            try {
+                gateway.readBillingState()
+                val result = gateway.billingStepUp()
+                val granted = result.getOrNull()
+                val error = result.exceptionOrNull()
+                when {
+                    granted == true -> {
+                        clearBillingStepUpRequest()
+                        UiMessageBus.post(
+                            text = "Billing verified — full billing access granted.",
+                            severity = UiMessageSeverity.Success,
+                        )
+                    }
+                    granted == false -> {
+                        markBillingStepUpFailed(
+                            "Verification didn't grant billing access. " +
+                                "Try the billing portal instead.",
+                        )
+                    }
+                    error != null -> {
+                        markBillingStepUpFailed(
+                            "Step-up failed: ${error.message ?: "unknown error"}",
+                        )
+                    }
+                }
+            } finally {
+                _billingBusy.value = false
+            }
+        }
+    }
+
+    private fun clearBillingStepUpRequest() {
+        if (_verificationRequest.value is GatewayVerificationRequest.BillingStepUp) {
+            _verificationRequest.value = null
+        }
+        pendingBillingStepUp = null
+    }
+
+    private fun markBillingStepUpFailed(message: String) {
+        val current = _verificationRequest.value
+        if (current is GatewayVerificationRequest.BillingStepUp) {
+            _verificationRequest.value = current.copy(error = message)
+        }
+        pendingBillingStepUp = pendingBillingStepUp?.copy(error = message)
+    }
+
+    /**
+     * User finished the free-tier browser challenge in the sheet: report the
+     * outcome to the account service. The client's poll clears the sheet
+     * once `free_tier.status` shows the challenge gone (mint authoritative).
+     */
+    fun completeFreeTierChallenge(outcome: String) {
+        val gateway = gatewayClient ?: return
+        val current = _verificationRequest.value
+        if (current !is GatewayVerificationRequest.FreeTier) return
+        gateway.reportFreeTierChallengeResult(current.challenge, outcome)
+    }
+
+    /**
+     * Dismiss the verification sheet. A free-tier challenge is reported
+     * `closed` (the user bailed on the browser step); a billing step-up is
+     * simply dropped locally — its RPC still resolves on its own schedule.
+     */
+    fun dismissVerification() {
+        val current = _verificationRequest.value ?: return
+        when (current) {
+            is GatewayVerificationRequest.FreeTier -> {
+                gatewayClient?.reportFreeTierChallengeResult(current.challenge, "closed")
+                _verificationRequest.value = pendingBillingStepUp
+                pendingBillingStepUp = null
+            }
+            is GatewayVerificationRequest.BillingStepUp -> clearBillingStepUpRequest()
+        }
+    }
+
     /** Server slash-command catalog (`commands.catalog`) — 4th allCommands source. */
     private val _serverCommands = MutableStateFlow<List<SlashCommand>>(emptyList())
     val serverCommands: StateFlow<List<SlashCommand>> = _serverCommands.asStateFlow()
@@ -4948,6 +5142,23 @@ class ChatViewModel : ViewModel() {
                 client.serverQueueSnapshot.collect { snapshot ->
                     if (gatewayClient !== client) return@collect
                     applyServerQueueSnapshot(snapshot)
+                }
+            }
+            launch {
+                // Phase D free-tier challenge state: null = the account
+                // service cleared it (poll) or the socket dropped (seed
+                // re-reports on reconnect). Drives the verification sheet.
+                client.freeTierChallenge.collect { challenge ->
+                    if (gatewayClient !== client) return@collect
+                    applyFreeTierChallenge(challenge)
+                }
+            }
+            launch {
+                // Phase D billing step-up verification frame: the device-flow
+                // URL + code that follows a `billing.step_up` RPC.
+                client.billingStepUpVerification.collect { verification ->
+                    if (gatewayClient !== client) return@collect
+                    if (verification != null) applyBillingStepUpVerification(verification)
                 }
             }
         }

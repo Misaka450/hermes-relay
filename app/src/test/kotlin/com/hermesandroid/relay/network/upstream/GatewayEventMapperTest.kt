@@ -135,6 +135,8 @@ class GatewayEventMapperTest {
         val noticeClears = mutableListOf<String>()
         val todoStates = mutableListOf<GatewayTodoState>()
         val sessionControls = mutableListOf<GatewaySessionControlSnapshot>()
+        val freeTierChallenges = mutableListOf<GatewayFreeTierChallenge>()
+        val billingStepUps = mutableListOf<GatewayBillingStepUpVerification>()
         val sessionUsages = mutableListOf<UsageInfo?>()
         val noticeLines = mutableListOf<String>()
         val sideAgentCompletes = mutableListOf<GatewaySideAgentComplete>()
@@ -179,6 +181,8 @@ class GatewayEventMapperTest {
             onNoticeClear = { noticeClears += it },
             onTodoUpdated = { todoStates += it },
             onSessionControl = { sessionControls += it },
+            onFreeTierChallenge = { freeTierChallenges += it },
+            onBillingStepUpVerification = { billingStepUps += it },
             onSessionUsage = { sessionUsages += it },
             onNotice = { noticeLines += it },
             onSideAgentComplete = { sideAgentCompletes += it },
@@ -1683,5 +1687,64 @@ class GatewayEventMapperTest {
         )
         assertNull(partial?.goal)
         assertEquals("p", partial?.heartbeat?.prompt)
+    }
+
+    @Test
+    fun `free tier challenge event and status parse`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "free_tier.challenge",
+            obj("""{"type":"browser","url":"https://example.test/challenge","required":true,"expires_in":600,"message":"check","attempt":3}"""),
+        )
+        assertEquals(1, r.freeTierChallenges.size)
+        val ch = r.freeTierChallenges.single()
+        assertEquals("https://example.test/challenge", ch.url)
+        assertTrue(ch.required)
+        assertEquals(600, ch.expiresIn)
+        assertEquals("check", ch.message)
+        assertEquals(3, ch.attempt)
+
+        // Same object nested in a free_tier.status result (late-connect path).
+        val status = GatewayEventMapper.parseFreeTierStatus(
+            obj("""{"has_guest":true,"enabled":true,"available":true,"notice_pending":false,"model":"m","label":"Free","challenge":{"type":"browser","url":"https://example.test/c2","required":false,"expires_in":60,"message":"","attempt":1}}"""),
+        )
+        assertEquals(true, status?.hasGuest)
+        assertEquals("https://example.test/c2", status?.challenge?.url)
+        assertEquals(false, status?.challenge?.required)
+        assertNull(status?.error)
+    }
+
+    @Test
+    fun `free tier challenge parse tolerates malformed shapes`() {
+        assertNull(GatewayEventMapper.parseFreeTierChallenge(null))
+        assertNull(GatewayEventMapper.parseFreeTierChallenge(obj("""{"required":true}""")))
+        assertNull(GatewayEventMapper.parseFreeTierChallenge(obj("""{"url":"  "}""")))
+        // Defaults: missing optional fields become empty/zero, required=false
+        // is carried faithfully (the hidden-probe discriminator).
+        val minimal = GatewayEventMapper.parseFreeTierChallenge(obj("""{"url":"https://example.test/x"}"""))
+        assertEquals(false, minimal?.required)
+        assertEquals(0, minimal?.expiresIn)
+        assertEquals("", minimal?.message)
+        assertEquals(0, minimal?.attempt)
+    }
+
+    @Test
+    fun `billing step up verification event parses url and code`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "billing.step_up.verification",
+            obj("""{"verification_url":"https://example.test/device","user_code":"ABCD-1234"}"""),
+        )
+        assertEquals(1, r.billingStepUps.size)
+        val v = r.billingStepUps.single()
+        assertEquals("https://example.test/device", v.verificationUrl)
+        assertEquals("ABCD-1234", v.userCode)
+        // Either part missing → no callback (can't show a half-built flow).
+        mapper.onEvent("billing.step_up.verification", obj("""{"verification_url":"https://example.test/d"}"""))
+        mapper.onEvent("billing.step_up.verification", obj("""{"user_code":"X"}"""))
+        assertEquals(1, r.billingStepUps.size)
+        assertNull(GatewayEventMapper.parseBillingStepUpVerification(null))
     }
 }

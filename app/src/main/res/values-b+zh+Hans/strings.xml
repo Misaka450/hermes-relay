@@ -4555,7 +4555,17 @@
     <string name="chat_control_subgoal_hint">添加子目标…</string>
     <string name="chat_control_subgoal_add">添加子目标</string>
     <string name="chat_control_subgoal_remove">删除子目标</string>
-    <string name="chat_activity_receipt_subagents">子代理</string>
+
+    <string name="chat_turn_verify_billing">应用内验证</string>
+    <string name="chat_verification_freetier_title">验证免费套餐</string>
+    <string name="chat_verification_freetier_body">Hermes 需要你在浏览器中快速完成一次验证，之后才能继续使用免费套餐。打开链接完成验证，再回来点「完成」。</string>
+    <string name="chat_verification_billing_title">验证账单权限</string>
+    <string name="chat_verification_billing_body">在浏览器中确认此验证码，即可为此设备授予完整的账单访问权限。</string>
+    <string name="chat_verification_open">打开</string>
+    <string name="chat_verification_copy">复制链接</string>
+    <string name="chat_verification_copied">已复制</string>
+    <string name="chat_verification_done">完成</string>
+    <string name="chat_verification_not_now">稍后</string>    <string name="chat_activity_receipt_subagents">子代理</string>
     <string name="chat_activity_receipt_process">后台命令</string>
     <string name="chat_activity_receipt_view_activity">查看活动</string>
     <string name="chat_activity_receipt_view_output">查看输出</string>

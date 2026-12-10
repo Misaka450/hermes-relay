@@ -3,7 +3,10 @@ package com.hermesandroid.relay.viewmodel
 import com.hermesandroid.relay.diagnostics.DiagnosticCategory
 import com.hermesandroid.relay.diagnostics.DiagnosticSeverity
 import com.hermesandroid.relay.diagnostics.DiagnosticsLog
+import com.hermesandroid.relay.network.upstream.GatewayBillingStepUpVerification
 import com.hermesandroid.relay.network.upstream.GatewayErrorSurface
+import com.hermesandroid.relay.network.upstream.GatewayFreeTierChallenge
+import com.hermesandroid.relay.network.upstream.GatewayVerificationRequest
 import com.hermesandroid.relay.network.upstream.GatewayGoalSnapshot
 import com.hermesandroid.relay.network.upstream.GatewaySessionControlSnapshot
 import com.hermesandroid.relay.network.upstream.GatewayPersistedTurn
@@ -187,5 +190,71 @@ class ChatFailureStateTest {
         assertNull(mergeSessionControl(null, cleared))
         assertNull(mergeSessionControl(controlSnapshot("aaa"), null))
         assertNull(mergeSessionControl(null, null))
+    }
+
+    private fun challenge(
+        url: String = "https://example.test/c",
+        required: Boolean = true,
+        attempt: Int = 1,
+    ) = GatewayFreeTierChallenge(
+        url = url,
+        required = required,
+        expiresIn = 600,
+        message = "",
+        attempt = attempt,
+    )
+
+    private fun billingRequest() = GatewayVerificationRequest.BillingStepUp(
+        verification = GatewayBillingStepUpVerification(
+            verificationUrl = "https://example.test/device",
+            userCode = "ABCD-1234",
+        ),
+        requestedAtMs = 42L,
+    )
+
+    @Test
+    fun `verification merge surfaces required challenge`() {
+        val merged = mergeVerificationRequest(null, null, challenge(), nowMs = 100L)
+        assertEquals(
+            GatewayVerificationRequest.FreeTier(challenge(), receivedAtMs = 100L),
+            merged,
+        )
+    }
+
+    @Test
+    fun `verification merge never surfaces hidden metering probe`() {
+        val probe = challenge(required = false)
+        assertNull(mergeVerificationRequest(null, null, probe, nowMs = 100L))
+        val billing = billingRequest()
+        assertEquals(
+            billing,
+            mergeVerificationRequest(billing, null, probe, nowMs = 100L),
+        )
+    }
+
+    @Test
+    fun `verification merge challenge outranks and restores held billing`() {
+        val billing = billingRequest()
+        // Challenge arrives while a step-up is showing: challenge wins.
+        val shown = mergeVerificationRequest(billing, null, challenge(), nowMs = 100L)
+        assertTrue(shown is GatewayVerificationRequest.FreeTier)
+        // Challenge clears: held step-up is restored.
+        val restored = mergeVerificationRequest(shown, billing, null, nowMs = 200L)
+        assertEquals(billing, restored)
+        // No held step-up → clears to null.
+        assertNull(mergeVerificationRequest(shown, null, null, nowMs = 200L))
+        // Clearing with no challenge showing leaves a step-up untouched.
+        assertEquals(billing, mergeVerificationRequest(billing, null, null, nowMs = 200L))
+    }
+
+    @Test
+    fun `verification merge dedupes same challenge`() {
+        val first = GatewayVerificationRequest.FreeTier(challenge(), receivedAtMs = 100L)
+        // Re-report (reconnect seed) of the same url+attempt keeps the
+        // original receipt time rather than resetting the sheet.
+        assertEquals(
+            first,
+            mergeVerificationRequest(first, null, challenge(), nowMs = 999L),
+        )
     }
 }

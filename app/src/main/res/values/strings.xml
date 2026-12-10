@@ -183,6 +183,16 @@
     <string name="chat_turn_switch_model">Switch to %1$s</string>
     <string name="chat_turn_use_credits">Continue with credits</string>
     <string name="chat_turn_add_credits">Add credits</string>
+    <string name="chat_turn_verify_billing">Verify in app</string>
+    <string name="chat_verification_freetier_title">Verify your free tier</string>
+    <string name="chat_verification_freetier_body">Hermes needs a quick browser check before the free tier can continue. Open the link, finish the check, then come back and tap Done.</string>
+    <string name="chat_verification_billing_title">Verify billing access</string>
+    <string name="chat_verification_billing_body">Confirm this code in your browser to grant full billing access on this device.</string>
+    <string name="chat_verification_open">Open</string>
+    <string name="chat_verification_copy">Copy link</string>
+    <string name="chat_verification_copied">Copied</string>
+    <string name="chat_verification_done">Done</string>
+    <string name="chat_verification_not_now">Not now</string>
     <string name="chat_turn_view_billing">View billing</string>
     <string name="chat_turn_resets_at">%1$s reset</string>
     <string name="chat_todo_progress">Tasks %1$d/%2$d</string>

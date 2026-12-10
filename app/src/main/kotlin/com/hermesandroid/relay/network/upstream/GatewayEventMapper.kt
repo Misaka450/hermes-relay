@@ -512,6 +512,15 @@ class GatewayEventMapper(
                 payload?.get("control") as? JsonObject,
             )?.let(callbacks.onSessionControl)
 
+            // Profile-global verification signals (Phase D): a browser
+            // challenge the account service is waiting on, and the billing
+            // step-up device flow. Both arrive outside any turn.
+            "free_tier.challenge" -> parseFreeTierChallenge(payload)
+                ?.let(callbacks.onFreeTierChallenge)
+
+            "billing.step_up.verification" -> parseBillingStepUpVerification(payload)
+                ?.let(callbacks.onBillingStepUpVerification)
+
             // Hermes 1.0 mid-turn usage tick: same `usage` object
             // `message.complete` carries, sent after every API call.
             "session.usage" -> callbacks.onSessionUsage(
@@ -1079,6 +1088,55 @@ class GatewayEventMapper(
                 lastFiredAt = payload.double("last_fired_at") ?: 0.0,
                 fireCount = payload.int("fire_count") ?: 0,
             )
+        }
+
+        /**
+         * `FreeTierChallengePayload` (contracts/config_free_tier_control.py):
+         * the `free_tier.challenge` event payload, and the same object nested
+         * as `free_tier.status`'s `challenge` field. Null without a usable
+         * URL; `required=false` marks the hidden metering probe.
+         */
+        fun parseFreeTierChallenge(payload: JsonObject?): GatewayFreeTierChallenge? {
+            if (payload == null) return null
+            val url = payload.string("url")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return GatewayFreeTierChallenge(
+                url = url,
+                required = payload.boolean("required") == true,
+                expiresIn = payload.int("expires_in") ?: 0,
+                message = payload.string("message").orEmpty(),
+                attempt = payload.int("attempt") ?: 0,
+            )
+        }
+
+        /** `free_tier.status` result: identity state + optional pending challenge. */
+        fun parseFreeTierStatus(payload: JsonObject?): GatewayFreeTierStatus? {
+            if (payload == null) return null
+            return GatewayFreeTierStatus(
+                hasGuest = payload.boolean("has_guest") == true,
+                enabled = payload.boolean("enabled") == true,
+                available = payload.boolean("available") == true,
+                noticePending = payload.boolean("notice_pending") == true,
+                model = payload.string("model").orEmpty(),
+                label = payload.string("label").orEmpty(),
+                error = payload.string("error")?.trim()?.takeIf(String::isNotEmpty),
+                challenge = parseFreeTierChallenge(payload["challenge"] as? JsonObject),
+            )
+        }
+
+        /**
+         * `BillingStepUpVerificationPayload` (contracts/events.py): the
+         * device-flow URL + user code for a `billing.step_up` in flight.
+         * Null unless both parts are present.
+         */
+        fun parseBillingStepUpVerification(
+            payload: JsonObject?,
+        ): GatewayBillingStepUpVerification? {
+            if (payload == null) return null
+            val url = payload.string("verification_url")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val code = payload.string("user_code")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return null
+            return GatewayBillingStepUpVerification(verificationUrl = url, userCode = code)
         }
 
         private fun parseTodoItem(item: JsonObject): GatewayTodo? {

@@ -196,6 +196,12 @@ class GatewayChatClient(
         private const val ATTACH_RPC_TIMEOUT_MS = 60_000L
         private const val COMPRESS_RPC_TIMEOUT_MS = 120_000L
 
+        /** `billing.step_up` waits on a human device authorization — minutes, not seconds. */
+        private const val BILLING_STEP_UP_TIMEOUT_MS = 300_000L
+
+        /** `free_tier.status` clear-watch cadence while a browser challenge is pending. */
+        private const val FREE_TIER_POLL_INTERVAL_MS = 3_000L
+
         /** Upstream image byte-upload RPC (underscore — `image.attach_bytes`, content_base64). */
         private const val ATTACH_METHOD_UPSTREAM = "image.attach_bytes"
 
@@ -425,6 +431,34 @@ class GatewayChatClient(
     private val _serverQueueSnapshot = MutableStateFlow<GatewayQueueSnapshot?>(null)
     val serverQueueSnapshot: StateFlow<GatewayQueueSnapshot?> = _serverQueueSnapshot.asStateFlow()
     private val serverQueueSeq = AtomicLong(0)
+
+    /**
+     * Pending required free-tier browser challenge (Phase D), or null when
+     * the account service is not waiting on one. Fed by `free_tier.challenge`
+     * frames + the `free_tier.status` re-report on (re)connect, and cleared
+     * when a status poll shows the challenge gone (mint is authoritative).
+     * Hidden metering probes (`required=false`) never land here — they are
+     * reported `unsupported` immediately. Profile-global, so it is NOT
+     * cleared on session switches; socket loss clears it (the reconnect
+     * seed re-reports whatever is still pending).
+     */
+    private val _freeTierChallenge = MutableStateFlow<GatewayFreeTierChallenge?>(null)
+    val freeTierChallenge: StateFlow<GatewayFreeTierChallenge?> = _freeTierChallenge.asStateFlow()
+
+    /** Poll loop watching [freeTierChallenge] clear server-side; cancelled on replace/clear. */
+    @Volatile
+    private var freeTierPollJob: Job? = null
+
+    /**
+     * Pending billing step-up device flow (Phase D): set by the
+     * `billing.step_up.verification` frame that follows a `billing.step_up`
+     * RPC, consumed by the ViewModel's verification sheet. Cleared when the
+     * RPC resolves (granted or not) or the socket dies.
+     */
+    private val _billingStepUpVerification =
+        MutableStateFlow<GatewayBillingStepUpVerification?>(null)
+    val billingStepUpVerification: StateFlow<GatewayBillingStepUpVerification?> =
+        _billingStepUpVerification.asStateFlow()
 
     /**
      * Exact model-callable tool names from upstream `session.info.tools` for
@@ -702,6 +736,10 @@ class GatewayChatClient(
     /** Hermes 1.0 `*.changed` watcher signals (cron/projects/platforms/pairing/skills). */
     @Volatile
     private var changeSignalListener: ((GatewayChangeSignal) -> Unit)? = null
+
+    /** Phase-D profile-global verification frames, dispatched pre session-drop. */
+    @Volatile
+    private var verificationListener: ((GatewayVerificationEvent) -> Unit)? = null
 
     /**
      * Which upload RPC name this socket understands — set after the first
@@ -1138,6 +1176,10 @@ class GatewayChatClient(
 
     fun setChangeSignalListener(listener: ((GatewayChangeSignal) -> Unit)?) {
         changeSignalListener = listener
+    }
+
+    fun setVerificationListener(listener: ((GatewayVerificationEvent) -> Unit)?) {
+        verificationListener = listener
     }
 
     /**
@@ -3047,6 +3089,137 @@ class GatewayChatClient(
         return rpc("billing.keep_going_on_credits", params)
     }
 
+    /** Long-poll budget for `billing.step_up`: the device flow can take minutes. */
+    private suspend fun ensurePhaseDConnected(): Result<Unit> {
+        if (webSocket == null || readySignal?.isCompleted != true) {
+            try {
+                connectMutex.withLock { ensureConnected() }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
+        return Result.success(Unit)
+    }
+
+    /**
+     * `free_tier.status` (ProfileParams): pure read of the free-tier identity
+     * state. The pending `challenge`, when present, is the late-connect
+     * re-report of a `free_tier.challenge` frame missed while offline.
+     */
+    suspend fun readFreeTierStatus(): Result<GatewayFreeTierStatus?> {
+        ensurePhaseDConnected().exceptionOrNull()?.let { return Result.failure(it) }
+        val params = buildJsonObject {
+            currentSessionProfile()?.let { put("profile", it) }
+        }
+        return rpc("free_tier.status", params).map {
+            GatewayEventMapper.parseFreeTierStatus(it)
+        }
+    }
+
+    /**
+     * `free_tier.challenge_result` (fire-and-forget): report how the browser
+     * window for one pending attempt ended. Params are a strict
+     * `FreeTierChallengeResultParams` (`url` + `attempt` + `outcome`), so
+     * only known keys are sent; `outcome` is already validated by callers.
+     */
+    fun reportFreeTierChallengeResult(challenge: GatewayFreeTierChallenge, outcome: String) {
+        scope.launch {
+            val params = buildJsonObject {
+                put("url", challenge.url)
+                put("attempt", challenge.attempt)
+                put("outcome", outcome)
+                currentSessionProfile()?.let { put("profile", it) }
+            }
+            rpc("free_tier.challenge_result", params)
+        }
+    }
+
+    /**
+     * `billing.state` refresh (ProfileParams, read-only): returns the raw
+     * result object for the A1 plan gauge; the typed fields the gauge needs
+     * are parsed by the caller. The step-up flow reads it before opening so
+     * the sheet reflects post-grant state.
+     */
+    suspend fun readBillingState(): Result<JsonObject> {
+        ensurePhaseDConnected().exceptionOrNull()?.let { return Result.failure(it) }
+        val params = buildJsonObject {
+            currentSessionProfile()?.let { put("profile", it) }
+        }
+        return rpc("billing.state", params)
+    }
+
+    /**
+     * `billing.step_up` (ProfileParams + optional `session_id`): starts the
+     * `billing:manage` device flow; the URL + user code arrive on
+     * `billing.step_up.verification` ([billingStepUpVerification]). Resolves
+     * with the result's `granted` flag — `false` (or an error envelope) means
+     * the server downscoped and the step-up did NOT land. The RPC can block
+     * for minutes while the user authorizes, hence the 5-minute budget.
+     * Only non-null optional keys are sent (strict params answer 4000).
+     */
+    suspend fun billingStepUp(): Result<Boolean?> {
+        ensurePhaseDConnected().exceptionOrNull()?.let { return Result.failure(it) }
+        val params = buildJsonObject {
+            currentSessionProfile()?.let { put("profile", it) }
+            liveSessionId?.let { put("session_id", it) }
+        }
+        return rpc("billing.step_up", params, timeoutMs = BILLING_STEP_UP_TIMEOUT_MS)
+            .map { result ->
+                (result["granted"] as? JsonPrimitive)?.booleanOrNull
+            }
+    }
+
+    /**
+     * Entry point for every free-tier challenge the account service raises
+     * (live frame or `free_tier.status` re-report). Hidden metering probes
+     * (`required=false`) are reported `unsupported` and never surfaced;
+     * required challenges become [freeTierChallenge] state and start the
+     * clear-watch poll. Re-reporting the same url+attempt (reconnect seed
+     * after a live frame) is a no-op.
+     */
+    private fun handleFreeTierChallenge(challenge: GatewayFreeTierChallenge) {
+        if (!challenge.required) {
+            reportFreeTierChallengeResult(challenge, "unsupported")
+            return
+        }
+        val current = _freeTierChallenge.value
+        if (current != null && current.url == challenge.url && current.attempt == challenge.attempt) {
+            return
+        }
+        _freeTierChallenge.value = challenge
+        verificationListener?.invoke(GatewayVerificationEvent.FreeTierChallenge(challenge))
+        startFreeTierPoll(challenge)
+    }
+
+    /** Poll `free_tier.status` until this attempt clears or its deadline lapses. */
+    private fun startFreeTierPoll(challenge: GatewayFreeTierChallenge) {
+        freeTierPollJob?.cancel()
+        freeTierPollJob = scope.launch {
+            val deadlineMs = System.currentTimeMillis() +
+                challenge.expiresIn.coerceAtLeast(30).toLong() * 1000L
+            while (true) {
+                delay(FREE_TIER_POLL_INTERVAL_MS)
+                val status = readFreeTierStatus().getOrNull() ?: continue
+                val pending = status.challenge
+                if (pending == null || pending.attempt != challenge.attempt ||
+                    pending.url != challenge.url
+                ) {
+                    break
+                }
+                if (System.currentTimeMillis() >= deadlineMs) break
+            }
+            // Cleared on this socket: drop the flow + poll handle. A pending
+            // attempt that merely expired reads the same way — the sheet
+            // disappears either way, and the next frame/seed re-raises it.
+            if (_freeTierChallenge.value?.attempt == challenge.attempt &&
+                _freeTierChallenge.value?.url == challenge.url
+            ) {
+                _freeTierChallenge.value = null
+            }
+            freeTierPollJob = null
+        }
+    }
+
     /**
      * Fetch the curated provider/model list (`model.options`) — the same RPC
      * the upstream desktop + TUI model picker uses (grok / kimi / gpt-5.5 …,
@@ -3403,6 +3576,11 @@ class GatewayChatClient(
         sessionDirectoryInvalidationListener = null
         sessionNoticeListener = null
         changeSignalListener = null
+        verificationListener = null
+        freeTierPollJob?.cancel()
+        freeTierPollJob = null
+        _freeTierChallenge.value = null
+        _billingStepUpVerification.value = null
         closeSocket("client shutdown")
         backgroundCloseJob?.cancel()
         // Stop the foreground collector — a replaced client must not keep
@@ -4478,6 +4656,13 @@ class GatewayChatClient(
                     put("params", buildJsonObject { put("server_requests", true) })
                 }.toString())
             }
+            // Phase D late-connect seed: a free-tier challenge raised while
+            // this socket was down is re-reported on `free_tier.status`.
+            // Best-effort fire-and-forget before readiness is released —
+            // legacy gateways without the method just skip it.
+            scope.launch {
+                readFreeTierStatus().getOrNull()?.challenge?.let { handleFreeTierChallenge(it) }
+            }
             ready.complete(Unit)
             return
         }
@@ -4492,6 +4677,27 @@ class GatewayChatClient(
         if (type in CHANGE_SIGNAL_TYPES) {
             val signal = GatewayEventMapper.parseChangeSignal(type, payload)
             if (signal != null) callbackDispatcher { changeSignalListener?.invoke(signal) }
+            return
+        }
+
+        // Phase D profile-global verification frames: broadcast outside any
+        // session, so they must be dispatched before the foreign-session drop
+        // below, exactly like the `*.changed` watcher signals above.
+        if (type == "free_tier.challenge") {
+            GatewayEventMapper.parseFreeTierChallenge(payload)?.let { challenge ->
+                callbackDispatcher { handleFreeTierChallenge(challenge) }
+            }
+            return
+        }
+        if (type == "billing.step_up.verification") {
+            GatewayEventMapper.parseBillingStepUpVerification(payload)?.let { verification ->
+                callbackDispatcher {
+                    _billingStepUpVerification.value = verification
+                    verificationListener?.invoke(
+                        GatewayVerificationEvent.BillingStepUp(verification),
+                    )
+                }
+            }
             return
         }
 

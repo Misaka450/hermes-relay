@@ -42,6 +42,12 @@ fun ChatTurnErrorCard(
     onSwitchModel: (GatewayUsageLimitSuggestion) -> Unit,
     onUseCredits: () -> Unit,
     onOpenBillingUrl: (String) -> Unit,
+    /**
+     * Phase D: run the `billing:manage` device-flow step-up in-app instead
+     * of (or alongside) the portal link. Default no-op so supervised/other
+     * call sites keep compiling; only the add-credits branch shows it.
+     */
+    onBillingStepUp: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val surface = failure.errorSurface
@@ -126,6 +132,9 @@ fun ChatTurnErrorCard(
                     }
 
                     "add_credits", "add_credits_and_keep_going" -> {
+                        TextButton(onClick = onBillingStepUp) {
+                            Text(stringResource(R.string.chat_turn_verify_billing))
+                        }
                         billingUrl?.takeIf { it.isNotBlank() }?.let { url ->
                             TextButton(onClick = { onOpenBillingUrl(url) }) {
                                 Text(stringResource(R.string.chat_turn_add_credits))

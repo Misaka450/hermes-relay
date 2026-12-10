@@ -213,6 +213,7 @@ import com.hermesandroid.relay.ui.components.ChatFailureDetailsDialog
 import com.hermesandroid.relay.ui.components.ChatFailurePanel
 import com.hermesandroid.relay.ui.components.ChatTurnErrorCard
 import com.hermesandroid.relay.ui.components.ChatSessionControlCard
+import com.hermesandroid.relay.ui.components.ChatVerificationSheet
 import com.hermesandroid.relay.ui.components.ChatTodoCard
 import com.hermesandroid.relay.ui.components.ChatTurnPausedRow
 import com.hermesandroid.relay.viewmodel.ChatFailureRoute
@@ -1017,6 +1018,8 @@ fun ChatScreen(
     val todoState by chatViewModel.todoState.collectAsState()
     val sessionControl by chatViewModel.sessionControl.collectAsState()
     val sessionControlBusy by chatViewModel.sessionControlBusy.collectAsState()
+    val verificationRequest by chatViewModel.verificationRequest.collectAsState()
+    val billingBusy by chatViewModel.billingBusy.collectAsState()
     val turnErrorUriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val preparingGatewaySessionId by chatViewModel.gatewayPreparingSessionId.collectAsState()
     val gatewaySocketState by chatViewModel.gatewaySocketState.collectAsState()
@@ -4678,6 +4681,7 @@ fun ChatScreen(
                         onOpenBillingUrl = { url ->
                             runCatching { turnErrorUriHandler.openUri(url) }
                         },
+                        onBillingStepUp = chatViewModel::startBillingStepUp,
                     )
                     else -> ChatFailurePanel(
                         failure = displayFailure,
@@ -4754,6 +4758,15 @@ fun ChatScreen(
                 }
             }
             ChatTodoCard(state = todoState)
+            // Phase D profile-global verification (free-tier challenge /
+            // billing step-up): state-driven, not a one-shot event, so it
+            // survives recomposition until the server clears it.
+            ChatVerificationSheet(
+                request = verificationRequest,
+                busy = billingBusy,
+                onFreeTierDone = { chatViewModel.completeFreeTierChallenge("done") },
+                onDismiss = chatViewModel::dismissVerification,
+            )
             ChatSessionControlCard(
                 snapshot = sessionControl,
                 busy = sessionControlBusy,
