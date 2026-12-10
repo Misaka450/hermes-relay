@@ -575,6 +575,14 @@ data class HermesSseEvent(
 }
 
 @Serializable
+data class PlanGaugeInfo(
+    @SerialName("id") val id: String = "",
+    @SerialName("label") val label: String = "",
+    @SerialName("used_bp") val usedBp: Int? = null,
+    @SerialName("resets_at_ms") val resetsAtMs: Long? = null
+)
+
+@Serializable
 data class UsageInfo(
     // Hermes naming
     @SerialName("input_tokens") val inputTokens: Int? = null,
@@ -591,7 +599,14 @@ data class UsageInfo(
     // context UI only when contextMax is non-null.
     @SerialName("context_used") val contextUsed: Int? = null,
     @SerialName("context_max") val contextMax: Int? = null,
-    @SerialName("context_percent") val contextPercent: Int? = null
+    @SerialName("context_percent") val contextPercent: Int? = null,
+    // Hermes 1.0 `Usage` extras (contracts/common.py): session cost + plan
+    // allowance gauge + prompt-cache warmth. All optional — older gateways
+    // omit them and every consumer must tolerate null.
+    @SerialName("cost_usd") val costUsd: Double? = null,
+    @SerialName("cost_status") val costStatus: String? = null,
+    @SerialName("plan_gauge") val planGauge: PlanGaugeInfo? = null,
+    @SerialName("cache_warm_until") val cacheWarmUntil: Double? = null
 ) {
     /** Resolved input tokens — prefers Hermes naming, falls back to OpenAI. */
     val resolvedInputTokens: Int? get() = inputTokens ?: promptTokens

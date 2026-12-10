@@ -153,6 +153,12 @@ class GatewayChatClient(
     private var profileSetAssetSupported: Boolean? = null
     companion object {
         private const val TAG = "GatewayChatClient"
+
+        /** Connection-scoped watcher invalidations (contracts/events.py). */
+        private val CHANGE_SIGNAL_TYPES = setOf(
+            "cron.changed", "projects.changed", "platforms.changed",
+            "pairing.changed", "skills.changed",
+        )
         private const val BOT_CHAT_TITLE = "Bot Chat"
 
         /**
@@ -388,6 +394,14 @@ class GatewayChatClient(
     /** Optional upstream project identity for the active session. */
     private val _serverProject = MutableStateFlow<GatewaySessionProject?>(null)
     val serverProject: StateFlow<GatewaySessionProject?> = _serverProject.asStateFlow()
+
+    /**
+     * Authoritative todo snapshot (`todo_state`) for the active session, seeded
+     * from session create/resume/compress results. Cleared on every session
+     * result apply so a prior session's list cannot leak across switches.
+     */
+    private val _serverTodoState = MutableStateFlow<GatewayTodoState?>(null)
+    val serverTodoState: StateFlow<GatewayTodoState?> = _serverTodoState.asStateFlow()
 
     /**
      * Exact model-callable tool names from upstream `session.info.tools` for
@@ -652,6 +666,19 @@ class GatewayChatClient(
     /** Process-wide durable-session invalidation/liveness edge. */
     @Volatile
     private var sessionDirectoryInvalidationListener: (() -> Unit)? = null
+
+    /**
+     * Idle-session `session.usage` / `notice` / side-agent completions for the
+     * exact live session, delivered between turns (desktop-driven edits).
+     * Mirrors the subagent listener: ownership rechecked on UI dispatch.
+     */
+    @Volatile
+    private var sessionNoticeListener:
+        ((storedSessionId: String, profile: String?, event: GatewaySessionNoticeEvent) -> Unit)? = null
+
+    /** Hermes 1.0 `*.changed` watcher signals (cron/projects/platforms/pairing/skills). */
+    @Volatile
+    private var changeSignalListener: ((GatewayChangeSignal) -> Unit)? = null
 
     /**
      * Which upload RPC name this socket understands — set after the first
@@ -1055,6 +1082,16 @@ class GatewayChatClient(
 
     fun setSessionDirectoryInvalidationListener(listener: (() -> Unit)?) {
         sessionDirectoryInvalidationListener = listener
+    }
+
+    fun setSessionNoticeListener(
+        listener: ((storedSessionId: String, profile: String?, event: GatewaySessionNoticeEvent) -> Unit)?,
+    ) {
+        sessionNoticeListener = listener
+    }
+
+    fun setChangeSignalListener(listener: ((GatewayChangeSignal) -> Unit)?) {
+        changeSignalListener = listener
     }
 
     /**
@@ -1638,6 +1675,7 @@ class GatewayChatClient(
                 inflight = inflight,
                 queued = queued,
                 autoContinue = autoContinue,
+                todoState = _serverTodoState.value,
                 handle = (if (boundTurn?.ended == true) activeTurn else boundTurn)
                     ?.takeUnless { it.ended },
             )
@@ -2919,6 +2957,29 @@ class GatewayChatClient(
     }
 
     /**
+     * Mirror the `billing.keep_going_on_credits {enabled}` RPC
+     * (billing_delegation_pets.py `BillingKeepGoingOnCreditsParams`, a
+     * `ProfileParams`): when the server offers credits as the escape from a
+     * usage-limit failure, `enabled = true` tells it future turns may spend
+     * credits instead of hard-failing. Connects on demand like [setPersonality].
+     * Only sent when the error card's credits branch is `use_credits`.
+     */
+    suspend fun setBillingKeepGoingOnCredits(enabled: Boolean): Result<JsonObject> {
+        if (webSocket == null || readySignal?.isCompleted != true) {
+            try {
+                connectMutex.withLock { ensureConnected() }
+            } catch (e: Exception) {
+                return Result.failure(e)
+            }
+        }
+        val params = buildJsonObject {
+            put("enabled", enabled)
+            currentSessionProfile()?.let { put("profile", it) }
+        }
+        return rpc("billing.keep_going_on_credits", params)
+    }
+
+    /**
      * Fetch the curated provider/model list (`model.options`) — the same RPC
      * the upstream desktop + TUI model picker uses (grok / kimi / gpt-5.5 …,
      * grouped by authenticated provider), NOT the api_server `/v1/models`
@@ -3272,6 +3333,8 @@ class GatewayChatClient(
         processEventListener = null
         subagentEventListener = null
         sessionDirectoryInvalidationListener = null
+        sessionNoticeListener = null
+        changeSignalListener = null
         closeSocket("client shutdown")
         backgroundCloseJob?.cancel()
         // Stop the foreground collector — a replaced client must not keep
@@ -3614,6 +3677,13 @@ class GatewayChatClient(
     private fun applySessionResultInfo(result: JsonObject) {
         _serverProject.value = null
         _serverTools.value = null
+        // todo_state rides on CanonicalSnapshot/resume results (null means the
+        // session has no todo list). Seed it here so the UI shows the current
+        // list before the next todo.updated frame; the revision guard in the
+        // ViewModel drops anything older than this seed.
+        _serverTodoState.value = GatewayEventMapper.parseTodoState(
+            result["todo_state"] as? JsonObject,
+        )
         // Hermes 1.0 CanonicalSnapshot carries execution_generation at top level
         // and per pending prompt; capture it for generation-fenced controls.
         (result["execution_generation"] as? JsonPrimitive)?.intOrNull?.let { executionGeneration = it }
@@ -4157,6 +4227,14 @@ class GatewayChatClient(
             return
         }
 
+        // Hermes 1.0 watcher signals: connection-scoped invalidations, not
+        // session events. Dispatched before the foreign-session drop below.
+        if (type in CHANGE_SIGNAL_TYPES) {
+            val signal = GatewayEventMapper.parseChangeSignal(type, payload)
+            if (signal != null) callbackDispatcher { changeSignalListener?.invoke(signal) }
+            return
+        }
+
         // Lazy create/resume returns before its AIAgent exists. The deferred
         // build publishes exact-session session.info when it is ready. Record
         // that edge before live-session routing so a fast build cannot race
@@ -4397,6 +4475,7 @@ class GatewayChatClient(
         if (consumeCancelledTurnEvent(type, eventSessionId)) return
         if (consumeSettledTurnTerminal(type, eventSessionId)) return
         dispatchSubagentEvent(type, payload, eventSessionId)
+        dispatchSessionNoticeEvent(type, payload, eventSessionId)
         var turn = activeTurn
         if (turn == null && type == "message.start") {
             // Unsolicited turns are accepted only with an explicit exact live-
@@ -4478,6 +4557,45 @@ class GatewayChatClient(
         callbackDispatcher {
             if (webSocket === socket && liveSessionId == liveId && storedSessionId == storedId &&
                 liveSessionProfile == profile && subagentEventListener === listener
+            ) listener(storedId, profile, event)
+        }
+    }
+
+    /**
+     * Idle-session `session.usage` / `notice` / side-agent completions on the
+     * exact live session, between turns. Mirrors [dispatchSubagentEvent]:
+     * socket, session, profile and listener ownership are rechecked on UI
+     * dispatch so a stale frame can't leak into a switched session.
+     */
+    private fun dispatchSessionNoticeEvent(type: String, payload: JsonObject?, eventSessionId: String?) {
+        val event: GatewaySessionNoticeEvent = when (type) {
+            "session.usage" -> GatewaySessionNoticeEvent.Usage(
+                GatewayEventMapper.parseGatewayUsage(payload?.get("usage") as? JsonObject),
+            )
+            "notice" -> GatewaySessionNoticeEvent.Notice(
+                payload?.stringField("message")?.trim()?.takeIf(String::isNotEmpty) ?: return,
+            )
+            "background.complete" -> GatewaySessionNoticeEvent.SideAgent(
+                GatewayEventMapper.parseSideAgentComplete(
+                    GatewaySideAgentComplete.KIND_BACKGROUND, payload,
+                ) ?: return,
+            )
+            "btw.complete" -> GatewaySessionNoticeEvent.SideAgent(
+                GatewayEventMapper.parseSideAgentComplete(
+                    GatewaySideAgentComplete.KIND_BTW, payload,
+                ) ?: return,
+            )
+            else -> return
+        }
+        val liveId = liveSessionId ?: return
+        val storedId = storedSessionId ?: return
+        if (eventSessionId.isNullOrBlank() || eventSessionId != liveId) return
+        val profile = liveSessionProfile
+        val socket = webSocket
+        val listener = sessionNoticeListener ?: return
+        callbackDispatcher {
+            if (webSocket === socket && liveSessionId == liveId && storedSessionId == storedId &&
+                liveSessionProfile == profile && sessionNoticeListener === listener
             ) listener(storedId, profile, event)
         }
     }
@@ -5475,6 +5593,12 @@ class GatewayChatClient(
         onStatusClear = { kind -> dispatchIfCurrent(stillCurrent) { callbacks.onStatusClear(kind) } },
         onNoticeShow = { notice -> dispatchIfCurrent(stillCurrent) { callbacks.onNoticeShow(notice) } },
         onNoticeClear = { key -> dispatchIfCurrent(stillCurrent) { callbacks.onNoticeClear(key) } },
+        onTodoUpdated = { state -> dispatchIfCurrent(stillCurrent) { callbacks.onTodoUpdated(state) } },
+        onSessionUsage = { usage -> dispatchIfCurrent(stillCurrent) { callbacks.onSessionUsage(usage) } },
+        onNotice = { message -> dispatchIfCurrent(stillCurrent) { callbacks.onNotice(message) } },
+        onSideAgentComplete = { complete ->
+            dispatchIfCurrent(stillCurrent) { callbacks.onSideAgentComplete(complete) }
+        },
         onSubmitRejected = { message ->
             dispatchIfCurrent(stillCurrent) { callbacks.onSubmitRejected(message) }
         },

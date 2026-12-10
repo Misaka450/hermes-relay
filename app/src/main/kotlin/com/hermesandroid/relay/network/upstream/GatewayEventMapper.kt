@@ -1,5 +1,6 @@
 package com.hermesandroid.relay.network.upstream
 
+import com.hermesandroid.relay.network.upstream.models.PlanGaugeInfo
 import com.hermesandroid.relay.network.upstream.models.UsageInfo
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -283,6 +284,11 @@ class GatewayEventMapper(
 
             "tool.complete" -> {
                 clearActivityStatuses()
+                // The todo tools merge their full snapshot into this frame
+                // (ToolCompletePayload.todos/revision); the dedicated
+                // todo.updated frame carries the same snapshot, so merge
+                // defensively — the revision guard drops the duplicate.
+                parseTodoState(payload)?.let(callbacks.onTodoUpdated)
                 val name = payload.effectiveToolIdentity().name
                 val toolId = payload.string("tool_id")
                     ?: openSyntheticIdsByName[name]?.removeFirstOrNull()
@@ -323,18 +329,37 @@ class GatewayEventMapper(
                     callbacks.onThinkingDelta(reasoning)
                 }
                 callbacks.onUsage(parseGatewayUsage(payload?.get("usage") as? JsonObject))
-                if (failed) {
+                val paused = payload.boolean("paused") == true
+                if (failed || paused) {
+                    // Structured failure detail (events.py `ErrorSurface` /
+                    // `BillingBlock` / `PersistedTurn`): parsed defensively so
+                    // older servers that omit them keep the plain failure.
+                    // A paused turn is not a failure to retry or report — it
+                    // surfaces so the UI can show the paused row instead.
+                    val errorSurface = payload.errorSurface()
                     callbacks.onFailure(
                         GatewayTurnFailure(
                             error = error?.takeIf { it.isNotBlank() }
                                 ?: text.orEmpty().ifBlank { "Turn failed" },
-                            recoverable = payload.boolean("recoverable") == true,
+                            recoverable = payload.boolean("recoverable") == true ||
+                                errorSurface?.retryable == true,
+                            errorSurface = errorSurface,
+                            billing = payload.billingBlock(),
+                            persistedTurn = payload.persistedTurn(),
+                            partial = payload.boolean("partial"),
+                            paused = if (paused) true else null,
+                            failureReason = payload.string("failure_reason")
+                                ?.trim()?.takeIf { it.isNotEmpty() },
+                            warning = payload.string("warning")
+                                ?.trim()?.takeIf { it.isNotEmpty() },
                         ),
                     )
-                    callbacks.onStatusUpdate(
-                        ERROR_STATUS_KIND,
-                        error?.takeIf { it.isNotBlank() } ?: text.orEmpty().ifBlank { "Turn failed" },
-                    )
+                    if (failed) {
+                        callbacks.onStatusUpdate(
+                            ERROR_STATUS_KIND,
+                            error?.takeIf { it.isNotBlank() } ?: text.orEmpty().ifBlank { "Turn failed" },
+                        )
+                    }
                 }
                 turnEnded = true
                 callbacks.onComplete()
@@ -346,6 +371,28 @@ class GatewayEventMapper(
                 if (isSessionOwnershipRejection(message)) {
                     callbacks.onSubmitRejected(message)
                 } else {
+                    val errorSurface = payload.errorSurface()
+                    if (errorSurface != null) {
+                        // Structured failure (events.py `ErrorPayload.error_surface`):
+                        // route through onFailure so the error card gets the
+                        // classification, and still fire onError for the plain
+                        // chat-error notice legacy consumers show.
+                        callbacks.onFailure(
+                            GatewayTurnFailure(
+                                error = message,
+                                recoverable = errorSurface.retryable,
+                                errorSurface = errorSurface,
+                                billing = payload.billingBlock(),
+                                persistedTurn = payload.persistedTurn(),
+                                partial = payload.boolean("partial"),
+                                paused = payload.boolean("paused")?.takeIf { it },
+                                failureReason = payload.string("failure_reason")
+                                    ?.trim()?.takeIf { it.isNotEmpty() },
+                                warning = payload.string("warning")
+                                    ?.trim()?.takeIf { it.isNotEmpty() },
+                            ),
+                        )
+                    }
                     callbacks.onError(message)
                 }
             }
@@ -457,6 +504,30 @@ class GatewayEventMapper(
 
             "notification.clear" ->
                 payload.string("key")?.trim()?.takeIf(String::isNotEmpty)?.let(callbacks.onNoticeClear)
+
+            "todo.updated" -> parseTodoState(payload)?.let(callbacks.onTodoUpdated)
+
+            // Hermes 1.0 mid-turn usage tick: same `usage` object
+            // `message.complete` carries, sent after every API call.
+            "session.usage" -> callbacks.onSessionUsage(
+                parseGatewayUsage(payload?.get("usage") as? JsonObject),
+            )
+
+            // Unkeyed one-liner (capability-refresh hint), unlike the sticky
+            // keyed `notification.show` channel above.
+            "notice" -> payload.string("message")?.trim()
+                ?.takeIf(String::isNotEmpty)?.let(callbacks.onNotice)
+
+            "background.complete" -> parseSideAgentComplete(
+                GatewaySideAgentComplete.KIND_BACKGROUND, payload,
+            )?.let(callbacks.onSideAgentComplete)
+
+            "btw.complete" -> parseSideAgentComplete(
+                GatewaySideAgentComplete.KIND_BTW, payload,
+            )?.let(callbacks.onSideAgentComplete)
+
+            // `preview.restart.complete` shares the shape but belongs to the
+            // desktop preview pipeline — deliberately ignored here.
 
             // Unknown event types remain forward-compatible no-ops.
             else -> Unit
@@ -719,8 +790,20 @@ class GatewayEventMapper(
             val contextUsed = usage.int("context_used")
             val contextMax = usage.int("context_max")
             val contextPercent = usage.int("context_percent")
+            val costUsd = usage.double("cost_usd")
+            val costStatus = usage.string("cost_status")?.trim()?.takeIf(String::isNotEmpty)
+            val planGauge = (usage["plan_gauge"] as? JsonObject)?.let { gauge ->
+                PlanGaugeInfo(
+                    id = gauge.string("id")?.trim().orEmpty(),
+                    label = gauge.string("label")?.trim().orEmpty(),
+                    usedBp = gauge.int("used_bp"),
+                    resetsAtMs = gauge.long("resets_at_ms"),
+                )
+            }
+            val cacheWarmUntil = usage.double("cache_warm_until")
             if (input == null && output == null && total == null &&
-                contextUsed == null && contextMax == null && contextPercent == null
+                contextUsed == null && contextMax == null && contextPercent == null &&
+                costUsd == null && planGauge == null
             ) {
                 return null
             }
@@ -731,6 +814,95 @@ class GatewayEventMapper(
                 contextUsed = contextUsed,
                 contextMax = contextMax,
                 contextPercent = contextPercent,
+                costUsd = costUsd,
+                costStatus = costStatus,
+                planGauge = planGauge,
+                cacheWarmUntil = cacheWarmUntil,
+            )
+        }
+
+        /**
+         * Parses a `SideAgentCompletePayload` (`background.complete` /
+         * `btw.complete`): `{task_id, text, question?}`. A blank text is
+         * still a completion (empty result), so only the task id gates.
+         */
+        fun parseSideAgentComplete(kind: String, payload: JsonObject?): GatewaySideAgentComplete? {
+            if (payload == null) return null
+            val taskId = payload.string("task_id")?.trim()?.takeIf(String::isNotEmpty) ?: return null
+            return GatewaySideAgentComplete(
+                kind = kind,
+                taskId = taskId,
+                text = payload.string("text") ?: payload.string("result") ?: "",
+                question = payload.string("question")?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+
+        /**
+         * Parses a `*.changed` watcher signal (`ChangeSignalPayload` — `{}` on
+         * legacy gateways, `{profiles[], profile_seqs{}, full_refresh}` on
+         * `projects.changed`). Unknown kinds yield null.
+         */
+        fun parseChangeSignal(type: String, payload: JsonObject?): GatewayChangeSignal? {
+            val kind = when (type) {
+                "cron.changed" -> GatewayChangeKind.CRON
+                "projects.changed" -> GatewayChangeKind.PROJECTS
+                "platforms.changed" -> GatewayChangeKind.PLATFORMS
+                "pairing.changed" -> GatewayChangeKind.PAIRING
+                "skills.changed" -> GatewayChangeKind.SKILLS
+                else -> return null
+            }
+            val profiles = (payload?.get("profiles") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                .orEmpty()
+            val seqs = (payload?.get("profile_seqs") as? JsonObject)
+                ?.mapNotNull { (name, value) ->
+                    (value as? JsonPrimitive)?.longOrNull?.let { name to it }
+                }
+                ?.toMap()
+                .orEmpty()
+            val fullRefresh = payload?.boolean("full_refresh") == true || profiles.isEmpty()
+            return GatewayChangeSignal(
+                kind = kind,
+                profiles = profiles,
+                profileSeqs = seqs,
+                fullRefresh = fullRefresh,
+            )
+        }
+
+        /**
+         * Parses a todo snapshot from a `todo.updated` frame, the
+         * `todos`/`revision` pair merged into `tool.complete`, or a session
+         * result's `todo_state` (`TodoState`). Mirrors the server's
+         * `_normalize_todo_state`: malformed shapes (non-list `todos`,
+         * unparseable `revision`) yield null, and an empty list at
+         * revision 0 is the server's unused-store marker, not a real clear.
+         * Individual items are tolerant — unknown keys are ignored, `text`
+         * falls back to `content`, unknown statuses fall back to `pending`.
+         */
+        fun parseTodoState(payload: JsonObject?): GatewayTodoState? {
+            if (payload == null) return null
+            val items = payload["todos"] as? JsonArray ?: return null
+            val revision = (payload["revision"] as? JsonPrimitive)?.intOrNull ?: return null
+            if (revision < 0) return null
+            if (items.isEmpty() && revision == 0) return null
+            val todos = items.mapNotNull { item ->
+                (item as? JsonObject)?.let { parseTodoItem(it) }
+            }
+            return GatewayTodoState(todos = todos, revision = revision)
+        }
+
+        private fun parseTodoItem(item: JsonObject): GatewayTodo? {
+            val text = item.string("text")?.takeIf { it.isNotBlank() }
+                ?: item.string("content")?.takeIf { it.isNotBlank() }
+                ?: return null
+            val status = item.string("status")?.trim()?.lowercase()
+                ?.takeIf { it in GatewayTodo.VALID_STATUSES }
+                ?: GatewayTodo.STATUS_PENDING
+            return GatewayTodo(
+                id = item.string("id")?.trim()?.takeIf { it.isNotEmpty() },
+                text = text,
+                status = status,
+                parent = item.string("parent")?.trim()?.takeIf { it.isNotEmpty() },
             )
         }
     }
@@ -769,6 +941,90 @@ private fun JsonObject?.effectiveToolIdentity(): GatewayToolIdentity {
         ?.toString()
         ?.takeIf { it.isNotBlank() && it != "null" }
     return GatewayToolIdentity(effectiveName, effectiveArgs)
+}
+
+/**
+ * Parses `error_surface` (events.py `ErrorSurface`) including the nested
+ * `usage_limit` with its `suggestions`/`credits`. Returns null when the frame
+ * carries no surface or the required `layer`/`code`/`retryable` trio is
+ * absent/malformed — older servers send plain failures without it.
+ */
+private fun JsonObject?.errorSurface(): GatewayErrorSurface? {
+    val surface = this?.get("error_surface") as? JsonObject ?: return null
+    val layer = surface.string("layer")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val code = surface.string("code")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val retryable = surface.boolean("retryable") ?: return null
+    return GatewayErrorSurface(
+        layer = layer,
+        code = code,
+        retryable = retryable,
+        provider = surface.string("provider")?.trim()?.takeIf { it.isNotEmpty() },
+        model = surface.string("model")?.trim()?.takeIf { it.isNotEmpty() },
+        resetsAt = surface.double("resets_at"),
+        billingUrl = surface.string("billing_url")?.trim()?.takeIf { it.isNotEmpty() },
+        orgId = surface.string("org_id")?.trim()?.takeIf { it.isNotEmpty() },
+        usageLimit = surface.usageLimit(),
+    )
+}
+
+private fun JsonObject?.usageLimit(): GatewayUsageLimit? {
+    val limit = this?.get("usage_limit") as? JsonObject ?: return null
+    val gaugeId = limit.string("gauge_id")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val suggestions = (limit["suggestions"] as? JsonArray)?.mapNotNull { item ->
+        val suggestion = item as? JsonObject ?: return@mapNotNull null
+        val model = suggestion.string("model")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        GatewayUsageLimitSuggestion(
+            model = model,
+            label = suggestion.string("label")?.trim()?.takeIf { it.isNotEmpty() } ?: model,
+            note = suggestion.string("note")?.trim().orEmpty(),
+            provider = suggestion.string("provider")?.trim()?.takeIf { it.isNotEmpty() } ?: "nous",
+        )
+    }.orEmpty()
+    val creditsAction = (limit["credits"] as? JsonObject)?.string("action")
+        ?.trim()?.takeIf { it.isNotEmpty() }
+    return GatewayUsageLimit(
+        gaugeId = gaugeId,
+        scope = limit.string("scope").orEmpty(),
+        limitName = limit.string("limit_name").orEmpty(),
+        resetsAtMs = limit.long("resets_at_ms"),
+        message = limit.string("message").orEmpty(),
+        suggestions = suggestions,
+        credits = creditsAction?.let { GatewayUsageLimitCredits(action = it) },
+        currentModel = limit.string("current_model").orEmpty(),
+    )
+}
+
+/** Parses `billing` (events.py `BillingBlock`); null when absent/malformed. */
+private fun JsonObject?.billingBlock(): GatewayBillingBlock? {
+    val billing = this?.get("billing") as? JsonObject ?: return null
+    val provider = billing.string("provider")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return GatewayBillingBlock(
+        provider = provider,
+        providerLabel = billing.string("provider_label")?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: provider,
+        model = billing.string("model").orEmpty(),
+        billingUrl = billing.string("billing_url")?.trim()?.takeIf { it.isNotEmpty() },
+        message = billing.string("message").orEmpty(),
+        isNous = billing.boolean("is_nous") == true,
+        unverified = billing.boolean("unverified"),
+    )
+}
+
+/** Parses `persisted_turn` (events.py `PersistedTurn`); null when absent. */
+private fun JsonObject?.persistedTurn(): GatewayPersistedTurn? {
+    val persisted = this?.get("persisted_turn") as? JsonObject ?: return null
+    val complete = persisted.boolean("complete") ?: return null
+    fun JsonObject?.intList(key: String): List<Int>? =
+        (this?.get(key) as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }
+    return GatewayPersistedTurn(
+        rowIds = persisted.intList("row_ids").orEmpty(),
+        complete = complete,
+        userRowId = persisted.int("user_row_id"),
+        finalAssistantRowId = persisted.int("final_assistant_row_id"),
+        userRowIds = persisted.intList("user_row_ids"),
+        submissionId = persisted.string("submission_id")?.trim()?.takeIf { it.isNotEmpty() },
+    )
 }
 
 private fun JsonObject?.string(key: String): String? =

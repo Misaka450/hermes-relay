@@ -179,6 +179,15 @@
     <string name="chat_failure_details_title">Response failure</string>
     <string name="chat_failure_details_guidance">Hermes reported this error. The app won’t switch routes or models automatically.</string>
     <string name="chat_failure_copy_details">Copy details</string>
+    <string name="chat_turn_paused">Paused</string>
+    <string name="chat_turn_switch_model">Switch to %1$s</string>
+    <string name="chat_turn_use_credits">Continue with credits</string>
+    <string name="chat_turn_add_credits">Add credits</string>
+    <string name="chat_turn_view_billing">View billing</string>
+    <string name="chat_turn_resets_at">%1$s reset</string>
+    <string name="chat_todo_progress">Tasks %1$d/%2$d</string>
+    <string name="chat_todo_expand">Show tasks</string>
+    <string name="chat_todo_collapse">Hide tasks</string>
     <string name="chat_failure_route_gateway">Gateway</string>
     <string name="chat_failure_route_api">Direct API</string>
     <string name="chat_open_settings">Open Settings</string>
@@ -3454,6 +3463,7 @@
     <string name="chat_slash_resume">Resume a previous session</string>
     <string name="chat_slash_background">Run a prompt in the background</string>
     <string name="chat_slash_btw">Side question using session context</string>
+    <string name="gateway_cron_changed_hint">Cron jobs changed on the server — reopen Manage to refresh</string>
     <string name="chat_slash_queue_label">Queue a prompt for the next turn</string>
     <string name="chat_slash_approve">Approve a pending command</string>
     <string name="chat_slash_deny">Deny a pending command</string>

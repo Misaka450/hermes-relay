@@ -109,7 +109,15 @@ import com.hermesandroid.relay.network.upstream.ReasoningEfforts
 import com.hermesandroid.relay.network.upstream.resolveReasoningEffortAvailability
 import com.hermesandroid.relay.network.upstream.GatewayAttachment
 import com.hermesandroid.relay.network.upstream.GatewayRpcException
+import com.hermesandroid.relay.network.upstream.GatewayChangeKind
+import com.hermesandroid.relay.network.upstream.GatewayChangeSignal
+import com.hermesandroid.relay.network.upstream.GatewaySessionNoticeEvent
+import com.hermesandroid.relay.network.upstream.GatewayPlanGauge
+import com.hermesandroid.relay.network.upstream.GatewaySideAgentComplete
+import com.hermesandroid.relay.network.upstream.GatewayTodoState
 import com.hermesandroid.relay.network.upstream.GatewayTurnCallbacks
+import com.hermesandroid.relay.network.upstream.GatewayTurnFailure
+import com.hermesandroid.relay.network.upstream.GatewayUsageLimitSuggestion
 import com.hermesandroid.relay.network.upstream.DashboardApiClient
 import com.hermesandroid.relay.network.upstream.ApiModelOption
 import com.hermesandroid.relay.network.upstream.ApiModelRoutingErrorCode
@@ -300,6 +308,35 @@ internal fun scopedChatFailure(
     failure: ChatFailureNotice?,
     currentSessionId: String?,
 ): ChatFailureNotice? = failure?.takeIf { it.sessionId == currentSessionId }
+
+/**
+ * Retry gate for a structured gateway failure (PLAN A1): a retry is only
+ * offered when the server classified the failure retryable AND the turn was
+ * NOT durably persisted (`persisted_turn.complete != true`) — retrying a
+ * persisted turn would double-deliver the user message. A paused turn is
+ * never retried either; it resumes on its own.
+ */
+internal fun isTurnFailureRetryable(failure: GatewayTurnFailure): Boolean =
+    failure.paused != true &&
+        failure.errorSurface?.retryable == true &&
+        failure.persistedTurn?.complete != true
+
+/**
+ * Monotonic merge for gateway task-list snapshots (PLAN A2): an incoming
+ * snapshot older than [current] (`revision` strictly less) is a late arrival
+ * and dropped; equal revisions repeat the same snapshot (the dedicated
+ * `todo.updated` frame after the merged `tool.complete` one), so re-applying
+ * is idempotent. A null [incoming] clears the list outright (session
+ * switched / cleared), after which the next valid frame always wins.
+ */
+internal fun mergeTodoState(
+    current: GatewayTodoState?,
+    incoming: GatewayTodoState?,
+): GatewayTodoState? {
+    if (incoming == null) return null
+    if (current != null && incoming.revision < current.revision) return current
+    return incoming
+}
 
 /**
  * True when [failure] is a conversation-history load failure
@@ -792,6 +829,9 @@ class ChatViewModel : ViewModel() {
         // from `appContextSettings` + a freshly-read PhoneSnapshot. See
         // `send()` below for the construction site.
         // === END PHASE3-status ===
+        /** Hermes 1.0 `*.changed` watcher signals coalesce for this long. */
+        private const val GATEWAY_CHANGE_DEBOUNCE_MS = 300L
+
         const val MEDIA_TAP_TO_DOWNLOAD = "Tap to download"
         const val MEDIA_HOST_ONLY = "File is on your Hermes host"
         private const val MEDIA_FETCH_TIMEOUT_MS = 120_000L
@@ -2870,6 +2910,8 @@ class ChatViewModel : ViewModel() {
             previousClient?.setBackgroundInteractionListener(null)
             previousClient?.setSubagentEventListener(null)
             previousClient?.setSessionDirectoryInvalidationListener(null)
+            previousClient?.setSessionNoticeListener(null)
+            previousClient?.setChangeSignalListener(null)
         }
         gatewayClient = client
         if (changed) {
@@ -2938,6 +2980,24 @@ class ChatViewModel : ViewModel() {
                     previousRevisions[it.stableKey] != it.revision
                 })
             }
+        }
+        // Hermes 1.0 idle-session events (exact live session, between turns):
+        // mid-turn usage ticks, unkeyed one-line notices, and /background +
+        // /btw side-agent completions. Same ownership guards as subagents.
+        client?.setSessionNoticeListener { sessionId, profile, event ->
+            if (gatewayClient !== client || streamingEndpoint != "gateway" ||
+                chatHandler?.currentSessionId?.value != sessionId ||
+                currentSessionProfileName() != profile
+            ) return@setSessionNoticeListener
+            when (event) {
+                is GatewaySessionNoticeEvent.Usage -> applySessionUsageTick(event.usageInfo)
+                is GatewaySessionNoticeEvent.Notice -> showGatewayNoticeLine(event.message)
+                is GatewaySessionNoticeEvent.SideAgent ->
+                    showSideAgentComplete(event.complete, sessionId)
+            }
+        }
+        client?.setChangeSignalListener { signal ->
+            if (gatewayClient === client) handleGatewayChangeSignal(signal)
         }
         client?.setSessionDirectoryInvalidationListener {
             // Gateway emits this only after durable session state changes. It
@@ -3322,15 +3382,7 @@ class ChatViewModel : ViewModel() {
             },
             onUsage = { usage ->
                 if (acceptsEvent() && usage != null) {
-                    inputTokens = usage.resolvedInputTokens
-                    outputTokens = usage.resolvedOutputTokens
-                    handler.onUsageReceived(
-                        messageId,
-                        inputTokens,
-                        outputTokens,
-                        usage.resolvedTotalTokens,
-                        null,
-                    )
+                    applyTerminalUsage(handler, messageId, usage)
                 }
             },
             onError = { message ->
@@ -3380,8 +3432,12 @@ class ChatViewModel : ViewModel() {
             onStatusClear = { kind ->
                 if (acceptsEvent()) handler.clearTurnStatus(kind)
             },
+            onSessionUsage = { usage -> applySessionUsageTick(usage) },
+            onNotice = { message -> showGatewayNoticeLine(message) },
+            onSideAgentComplete = ::showSideAgentCompleteTurn,
             onNoticeShow = ::showGatewayNotice,
-            onNoticeClear = ::clearGatewayNotice,
+            onTodoUpdated = { state -> applyTodoState(state) },
+                        onNoticeClear = ::clearGatewayNotice,
         )
         return GatewayInboundTurnRegistration(
             callbacks = callbacks,
@@ -3823,6 +3879,40 @@ class ChatViewModel : ViewModel() {
     private val _contextWindow = MutableStateFlow<ContextWindowUsage?>(null)
     val contextWindow: StateFlow<ContextWindowUsage?> = _contextWindow.asStateFlow()
 
+    /**
+     * Hermes 1.0 plan-window quota gauge (`usage.plan_gauge`): share of the
+     * current allowance window already used. Null when the server's plan
+     * metering is absent; reset on session switch / new / clear like the
+     * context window.
+     */
+    private val _planGauge = MutableStateFlow<GatewayPlanGauge?>(null)
+    val planGauge: StateFlow<GatewayPlanGauge?> = _planGauge.asStateFlow()
+
+    /** Debounced `*.changed` kinds awaiting a catalog refresh. */
+    private val pendingChangeKinds = mutableSetOf<GatewayChangeKind>()
+    private var changeSignalDebounceJob: Job? = null
+
+    /**
+     * Latest gateway task-list snapshot (`todo_state` seed from session
+     * results + live `todo.updated` / `tool.complete` frames). Strictly
+     * per-session: the revision guard in [applyTodoState] drops late frames,
+     * and every session switch / new / clear resets it to null.
+     */
+    private val _todoState = MutableStateFlow<GatewayTodoState?>(null)
+    val todoState: StateFlow<GatewayTodoState?> = _todoState.asStateFlow()
+
+    /**
+     * Merge a todo snapshot under the monotonic revision guard: frames older
+     * than the current snapshot (`revision` strictly less) are late arrivals
+     * and dropped; equal revisions repeat the same snapshot (e.g. the
+     * dedicated frame after the merged `tool.complete` one), so re-applying
+     * is idempotent. A null snapshot (session switched / cleared) means the
+     * next valid frame always wins.
+     */
+    private fun applyTodoState(state: GatewayTodoState?) {
+        _todoState.value = mergeTodoState(_todoState.value, state)
+    }
+
     /** Server slash-command catalog (`commands.catalog`) — 4th allCommands source. */
     private val _serverCommands = MutableStateFlow<List<SlashCommand>>(emptyList())
     val serverCommands: StateFlow<List<SlashCommand>> = _serverCommands.asStateFlow()
@@ -3869,6 +3959,129 @@ class ChatViewModel : ViewModel() {
 
     private fun clearGatewayNotice(key: String) {
         UiMessageBus.clear(key)
+    }
+
+    /**
+     * Hermes 1.0 unkeyed `notice` one-liner (capability-refresh hint after a
+     * model switch). Transient like [showGatewayNotice], but unkeyed: no
+     * sticky clear channel, so it expires on its own TTL.
+     */
+    private fun showGatewayNoticeLine(message: String) {
+        UiMessageBus.post(text = message)
+    }
+
+    /**
+     * Mid-turn `session.usage` tick between turns: same `usage` object the
+     * terminal `message.complete` carries. Feeds the live usage/context
+     * meters only; the terminal frame's value stays authoritative, so an
+     * idle tick never overwrites a streaming message's usage row.
+     */
+    private fun applySessionUsageTick(usage: UsageInfo?) {
+        if (usage == null) return
+        applyLiveUsageMeters(usage)
+    }
+
+    /**
+     * Shared live-meter merge for mid-turn ticks: session-cumulative token
+     * counters, the context-window bar, and the plan quota gauge. Pure
+     * meter state — no per-message rows, so the final `message.complete`
+     * frame always wins on completion.
+     */
+    private fun applyLiveUsageMeters(usage: UsageInfo) {
+        val ctxMax = usage.contextMax
+        if (ctxMax != null && ctxMax > 0) {
+            val used = usage.contextUsed
+            val percent = usage.contextPercent
+            _contextUsage.value = when {
+                used != null -> (used.toFloat() / ctxMax).coerceIn(0f, 1f)
+                percent != null -> (percent / 100f).coerceIn(0f, 1f)
+                else -> _contextUsage.value
+            }
+            if (used != null) {
+                _contextWindow.value = ContextWindowUsage(usedTokens = used, maxTokens = ctxMax)
+            }
+        }
+        usage.planGauge?.let { gauge ->
+            _planGauge.value = GatewayPlanGauge(
+                id = gauge.id,
+                label = gauge.label,
+                usedBp = gauge.usedBp,
+                resetsAtMs = gauge.resetsAtMs,
+            )
+        }
+    }
+
+    /**
+     * Terminal `message.complete` usage: per-message row (with real cost
+     * when the server reports it) plus the live meters. The row write keeps
+     * the `message.complete`-wins invariant — mid-turn ticks never touch it.
+     */
+    private fun applyTerminalUsage(
+        handler: ChatHandler,
+        messageId: String,
+        usage: UsageInfo,
+    ) {
+        applyLiveUsageMeters(usage)
+        handler.onUsageReceived(
+            messageId,
+            usage.resolvedInputTokens,
+            usage.resolvedOutputTokens,
+            usage.resolvedTotalTokens,
+            usage.costUsd,
+        )
+    }
+
+    /** Hermes 1.0 `/background` + `/btw` completion on the current session. */
+    private fun showSideAgentComplete(complete: GatewaySideAgentComplete, sessionId: String) {
+        if (chatHandler?.currentSessionId?.value != sessionId) return
+        val text = complete.text.trim()
+        if (text.isEmpty()) return
+        chatHandler?.addSystemNotice(text)
+    }
+
+    /** Turn-path wrapper: the owning session is the callback's handler scope. */
+    private fun showSideAgentCompleteTurn(complete: GatewaySideAgentComplete) {
+        val sessionId = chatHandler?.currentSessionId?.value ?: return
+        showSideAgentComplete(complete, sessionId)
+    }
+
+    /** Hermes 1.0 `*.changed` watcher signals: debounced catalog refreshes. */
+    private fun handleGatewayChangeSignal(signal: GatewayChangeSignal) {
+        val kinds = pendingChangeKinds
+        kinds += signal.kind
+        changeSignalDebounceJob?.cancel()
+        changeSignalDebounceJob = viewModelScope.launch {
+            delay(GATEWAY_CHANGE_DEBOUNCE_MS)
+            val batch = pendingChangeKinds.toSet()
+            pendingChangeKinds.clear()
+            for (kind in batch) {
+                when (kind) {
+                    GatewayChangeKind.CRON -> refreshCronCatalog()
+                    GatewayChangeKind.PROJECTS -> scheduleProjectsRefresh()
+                    GatewayChangeKind.PLATFORMS -> schedulePlatformsRefresh()
+                    GatewayChangeKind.PAIRING -> refreshPairedDevices()
+                    GatewayChangeKind.SKILLS -> refreshSkills()
+                }
+            }
+        }
+    }
+
+    private fun refreshCronCatalog() {
+        // The cron catalog lives in DashboardManagementScreen state; the
+        // connection-scoped signal only tells us it went stale. Surface a
+        // transient hint instead of forcing a screen rebuild.
+        UiMessageBus.post(
+            text = appContext?.getString(R.string.gateway_cron_changed_hint)
+                ?: "Cron jobs changed on the server",
+        )
+    }
+
+    private fun scheduleProjectsRefresh() = Unit
+
+    private fun schedulePlatformsRefresh() = Unit
+
+    private fun refreshPairedDevices() {
+        if (_sessionListUnavailable.value) Unit else refreshSessions()
     }
 
     fun reactToMessage(message: ChatMessage, emoji: String?) {
@@ -4538,6 +4751,14 @@ class ChatViewModel : ViewModel() {
                     _gatewayProjectName.value = project?.name
                 }
             }
+            launch {
+                // todo_state seed from session results — same revision guard
+                // as live frames, so a stale seed can't rewind the list.
+                client.serverTodoState.collect { seeded ->
+                    if (gatewayClient !== client) return@collect
+                    applyTodoState(seeded)
+                }
+            }
         }
     }
 
@@ -4575,6 +4796,15 @@ class ChatViewModel : ViewModel() {
     private val _emptyTurnStatus = MutableStateFlow<String?>(null)
     private val _chatFailure = MutableStateFlow<ChatFailureNotice?>(null)
     val chatFailure: StateFlow<ChatFailureNotice?> = _chatFailure.asStateFlow()
+
+    /**
+     * Latest structured gateway turn failure (PLAN A1 error card). Null when
+     * the last turn did not fail structurally; cleared on dismiss/retry and
+     * superseded by the next failure. Rendered above the composer by
+     * ChatScreen — a `paused` failure renders the paused row only.
+     */
+    private val _turnErrorState = MutableStateFlow<GatewayTurnFailure?>(null)
+    val turnErrorState: StateFlow<GatewayTurnFailure?> = _turnErrorState.asStateFlow()
 
     // Delegated to ChatHandler
     val messages: StateFlow<List<ChatMessage>>
@@ -4615,6 +4845,7 @@ class ChatViewModel : ViewModel() {
 
     fun dismissChatFailure() {
         _chatFailure.value = null
+        _turnErrorState.value = null
         chatHandler?.clearError()
     }
 
@@ -4624,6 +4855,76 @@ class ChatViewModel : ViewModel() {
     ) {
         _chatFailure.value = failure
         recordChatFailureDiagnostic(failure, liveSessionId)
+    }
+
+    /**
+     * Single convergence point for gateway `GatewayTurnFailure`s (PLAN A1):
+     * stores the structured failure for the error card AND keeps publishing
+     * the legacy [ChatFailureNotice] so the failure panel, diagnostics and
+     * retry-history paths are unchanged. Paused turns only update the
+     * structured state (the UI renders the paused row, never the card, and
+     * no failure notice/retry is published for them).
+     */
+    private fun handleGatewayTurnFailure(
+        failure: GatewayTurnFailure,
+        turnId: String,
+        confirmedModel: String?,
+        confirmedProvider: String?,
+        storedSession: String?,
+        liveSessionId: String?,
+    ) {
+        _turnErrorState.value = failure
+        if (failure.paused == true) return
+        publishChatFailure(
+            ChatFailureNotice(
+                sessionId = storedSession,
+                turnId = turnId,
+                rawError = failure.error,
+                route = ChatFailureRoute.GATEWAY,
+                model = confirmedModel,
+                provider = confirmedProvider,
+                recoverable = failure.recoverable,
+            ),
+            liveSessionId = liveSessionId,
+        )
+    }
+
+    /**
+     * Retry the failed turn from the error card. Only offered when
+     * [isTurnFailureRetryable] — re-sending after a persisted-complete turn
+     * would double-deliver the user message.
+     */
+    fun retryTurnFromErrorCard() {
+        val failure = _turnErrorState.value ?: return
+        if (!isTurnFailureRetryable(failure)) return
+        dismissChatFailure()
+        retryLastMessage()
+    }
+
+    /** Error-card suggestion: switch to the alternate model via the normal
+     *  picker path ([selectModel] → gateway `session.mutate{operation:model}`). */
+    fun switchModelFromTurnError(suggestion: GatewayUsageLimitSuggestion) {
+        dismissChatFailure()
+        selectModel(suggestion.model, suggestion.provider)
+    }
+
+    /**
+     * Error-card credits escape (`credits.action == "use_credits"`): tell the
+     * server future turns may spend credits (`billing.keep_going_on_credits
+     * {enabled:true}`), then clear the card. The failed turn itself is not
+     * auto-resent — the user retries or keeps chatting explicitly.
+     */
+    fun useCreditsFromTurnError() {
+        val gateway = gatewayClient ?: return
+        viewModelScope.launch {
+            val result = gateway.setBillingKeepGoingOnCredits(enabled = true)
+            if (result.isSuccess) {
+                dismissChatFailure()
+                _transientNotice.tryEmit("Credits enabled — future turns can use credits.")
+            } else {
+                _transientNotice.tryEmit("Couldn't enable credits. Try again.")
+            }
+        }
     }
 
     private fun publishHistoryLoadFailure(sessionId: String, error: Throwable) {
@@ -5080,6 +5381,8 @@ class ChatViewModel : ViewModel() {
                 _pendingAsk.value = null
                 _contextUsage.value = null
                 _contextWindow.value = null
+                _planGauge.value = null
+                _todoState.value = null
                 _yoloEnabled.value = null
                 _fastEnabled.value = null
                 resetApprovalModeState()
@@ -5386,6 +5689,7 @@ class ChatViewModel : ViewModel() {
         _pendingAsk.value = null
         _contextUsage.value = null
         _contextWindow.value = null
+        _todoState.value = null
         _yoloEnabled.value = null
         _fastEnabled.value = null
         resetApprovalModeState()
@@ -6079,6 +6383,7 @@ class ChatViewModel : ViewModel() {
             handler.clearMessages()
             _contextUsage.value = null
             _contextWindow.value = null
+            _todoState.value = null
             dismissPendingAskNotification()
             _pendingAsk.value = null
             _yoloEnabled.value = null
@@ -6120,6 +6425,8 @@ class ChatViewModel : ViewModel() {
                         handler.clearMessages()
                         _contextUsage.value = null
                         _contextWindow.value = null
+                _planGauge.value = null
+                        _todoState.value = null
                         dismissPendingAskNotification()
                         _pendingAsk.value = null
                         _yoloEnabled.value = null
@@ -6172,6 +6479,7 @@ class ChatViewModel : ViewModel() {
         handler.clearMessages()
         _contextUsage.value = null
         _contextWindow.value = null
+        _todoState.value = null
         dismissPendingAskNotification()
         _pendingAsk.value = null
         onSessionChanged?.invoke(null)
@@ -6213,6 +6521,7 @@ class ChatViewModel : ViewModel() {
         }
         _contextUsage.value = null
         _contextWindow.value = null
+        _todoState.value = null
         dismissPendingAskNotification()
         _pendingAsk.value = null
         onSessionChanged?.invoke(null)
@@ -6332,6 +6641,7 @@ class ChatViewModel : ViewModel() {
         handler.clearMessages()
         _contextUsage.value = null
         _contextWindow.value = null
+        _todoState.value = null
         dismissPendingAskNotification()
         _pendingAsk.value = null
         _yoloEnabled.value = null
@@ -8550,13 +8860,7 @@ class ChatViewModel : ViewModel() {
             },
             onUsage = { usage ->
                 if (owns() && usage != null) {
-                    handler.onUsageReceived(
-                        messageId,
-                        usage.resolvedInputTokens,
-                        usage.resolvedOutputTokens,
-                        usage.resolvedTotalTokens,
-                        null,
-                    )
+                    applyTerminalUsage(handler, messageId, usage)
                 }
             },
             onError = { error ->
@@ -8612,8 +8916,12 @@ class ChatViewModel : ViewModel() {
             onStatusClear = { kind ->
                 if (owns()) handler.clearTurnStatus(kind)
             },
+            onSessionUsage = { usage -> applySessionUsageTick(usage) },
+            onNotice = { message -> showGatewayNoticeLine(message) },
+            onSideAgentComplete = ::showSideAgentCompleteTurn,
             onNoticeShow = ::showGatewayNotice,
-            onNoticeClear = ::clearGatewayNotice,
+            onTodoUpdated = { state -> applyTodoState(state) },
+                        onNoticeClear = ::clearGatewayNotice,
         )
     }
 
@@ -10616,41 +10924,7 @@ class ChatViewModel : ViewModel() {
             }
         }
         val onUsageCb = { usage: UsageInfo? ->
-            if (usage != null) {
-                val tokIn = usage.resolvedInputTokens
-                val tokOut = usage.resolvedOutputTokens
-                if (tokIn != null || tokOut != null) {
-                    lastInputTokens = tokIn
-                    lastOutputTokens = tokOut
-                    handler.onUsageReceived(
-                        currentMessageId,
-                        tokIn,
-                        tokOut,
-                        usage.resolvedTotalTokens,
-                        null
-                    )
-                }
-                // Context-window meter (gateway only — present when the
-                // server's context compressor is active). Session-cumulative
-                // by design; per-message token displays above stay on the
-                // same semantics they had before.
-                val ctxMax = usage.contextMax
-                if (ctxMax != null && ctxMax > 0) {
-                    val used = usage.contextUsed
-                    val percent = usage.contextPercent
-                    _contextUsage.value = when {
-                        used != null -> (used.toFloat() / ctxMax).coerceIn(0f, 1f)
-                        percent != null -> (percent / 100f).coerceIn(0f, 1f)
-                        else -> _contextUsage.value
-                    }
-                    // Keep the absolute token window in lockstep so the bar can
-                    // render `used / max` — only when the server gave a real
-                    // `context_used` (percent-only servers stay token-less).
-                    if (used != null) {
-                        _contextWindow.value = ContextWindowUsage(usedTokens = used, maxTokens = ctxMax)
-                    }
-                }
-            }
+            if (usage != null) applyTerminalUsage(handler, currentMessageId, usage)
         }
         val onErrorCb = { errorMsg: String ->
             markTransportFailed(errorMsg)
@@ -11165,16 +11439,12 @@ class ChatViewModel : ViewModel() {
                                 ?.takeIf { it.isNotBlank() }
                                 ?: providerOverride
                             val storedSession = handler.currentSessionId.value
-                            publishChatFailure(
-                                ChatFailureNotice(
-                                    sessionId = storedSession,
-                                    turnId = currentMessageId,
-                                    rawError = failure.error,
-                                    route = ChatFailureRoute.GATEWAY,
-                                    model = confirmedModel,
-                                    provider = confirmedProvider,
-                                    recoverable = failure.recoverable,
-                                ),
+                            handleGatewayTurnFailure(
+                                failure = failure,
+                                turnId = currentMessageId,
+                                confirmedModel = confirmedModel,
+                                confirmedProvider = confirmedProvider,
+                                storedSession = storedSession,
                                 liveSessionId = storedSession?.let(gateway::currentLiveSessionId),
                             )
                         },
@@ -11192,7 +11462,11 @@ class ChatViewModel : ViewModel() {
                         onStatusClear = { kind ->
                             handler.clearTurnStatus(kind)
                         },
-                        onNoticeShow = ::showGatewayNotice,
+                        onSessionUsage = { usage -> applySessionUsageTick(usage) },
+            onNotice = { message -> showGatewayNoticeLine(message) },
+            onSideAgentComplete = ::showSideAgentCompleteTurn,
+            onNoticeShow = ::showGatewayNotice,
+                        onTodoUpdated = { state -> applyTodoState(state) },
                         onNoticeClear = ::clearGatewayNotice,
                     ),
                     attachments = (attachments.orEmpty() + gatewayOnlyAttachments)
@@ -12145,6 +12419,10 @@ class ChatViewModel : ViewModel() {
         gatewayClient?.setUnmatchedTurnCompleteListener(null)
         gatewayClient?.setBackgroundInteractionListener(null)
         gatewayClient?.setSubagentEventListener(null)
+        gatewayClient?.setSessionNoticeListener(null)
+        gatewayClient?.setChangeSignalListener(null)
+        changeSignalDebounceJob?.cancel()
+        changeSignalDebounceJob = null
         backgroundPendingInteractions.clear()
         backgroundNeedsInputKeys.clear()
         publishBackgroundSessionActivity()

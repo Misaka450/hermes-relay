@@ -3,6 +3,11 @@ package com.hermesandroid.relay.viewmodel
 import com.hermesandroid.relay.diagnostics.DiagnosticCategory
 import com.hermesandroid.relay.diagnostics.DiagnosticSeverity
 import com.hermesandroid.relay.diagnostics.DiagnosticsLog
+import com.hermesandroid.relay.network.upstream.GatewayErrorSurface
+import com.hermesandroid.relay.network.upstream.GatewayPersistedTurn
+import com.hermesandroid.relay.network.upstream.GatewayTodo
+import com.hermesandroid.relay.network.upstream.GatewayTodoState
+import com.hermesandroid.relay.network.upstream.GatewayTurnFailure
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -41,6 +46,56 @@ class ChatFailureStateTest {
         assertFalse(isHistoryLoadFailureNotice(failure))
     }
 
+    private fun turnFailure(
+        retryable: Boolean = true,
+        persistedComplete: Boolean? = null,
+        paused: Boolean? = null,
+    ) = GatewayTurnFailure(
+        error = "provider failed",
+        recoverable = retryable,
+        errorSurface = GatewayErrorSurface(
+            layer = "provider",
+            code = "unavailable",
+            retryable = retryable,
+        ),
+        persistedTurn = persistedComplete?.let {
+            GatewayPersistedTurn(complete = it)
+        },
+        paused = paused,
+    )
+
+    @Test
+    fun `retryable surface without persisted complete allows retry`() {
+        assertTrue(isTurnFailureRetryable(turnFailure(retryable = true)))
+        assertTrue(
+            isTurnFailureRetryable(turnFailure(retryable = true, persistedComplete = false)),
+        )
+    }
+
+    @Test
+    fun `persisted complete blocks retry even when surface is retryable`() {
+        // Retrying a durably persisted turn would double-deliver the user
+        // message — the mutual exclusion is the whole point of the gate.
+        assertFalse(
+            isTurnFailureRetryable(turnFailure(retryable = true, persistedComplete = true)),
+        )
+    }
+
+    @Test
+    fun `non retryable surface never allows retry`() {
+        assertFalse(isTurnFailureRetryable(turnFailure(retryable = false)))
+        assertFalse(
+            isTurnFailureRetryable(turnFailure(retryable = false, persistedComplete = false)),
+        )
+    }
+
+    @Test
+    fun `paused failure never allows retry`() {
+        assertFalse(
+            isTurnFailureRetryable(turnFailure(retryable = true, paused = true)),
+        )
+    }
+
     @Test
     fun `structured failure records reviewable redacted route identity`() {
         DiagnosticsLog.clear()
@@ -62,5 +117,44 @@ class ChatFailureStateTest {
         assertTrue(entry.detail.orEmpty().contains("live_session=live-a"))
         assertTrue(entry.detail.orEmpty().contains("HTTP 404"))
         assertFalse(entry.detail.orEmpty().contains("secret-value"))
+    }
+
+    // PLAN A2: monotonic todo snapshot merge (revision guard).
+
+    private fun todoState(revision: Int) = GatewayTodoState(
+        todos = listOf(
+            GatewayTodo(id = "t1", text = "task", status = GatewayTodo.STATUS_PENDING),
+        ),
+        revision = revision,
+    )
+
+    @Test
+    fun `todo merge accepts first and newer revisions`() {
+        val seeded = todoState(2)
+        assertEquals(seeded, mergeTodoState(null, seeded))
+        val newer = todoState(5)
+        assertEquals(newer, mergeTodoState(seeded, newer))
+    }
+
+    @Test
+    fun `todo merge drops late frames with older revision`() {
+        val current = todoState(5)
+        assertEquals(current, mergeTodoState(current, todoState(3)))
+        assertEquals(current, mergeTodoState(current, todoState(0)))
+    }
+
+    @Test
+    fun `todo merge re-applies equal revision idempotently`() {
+        // tool.complete and the following todo.updated carry the same snapshot.
+        val current = todoState(4)
+        assertEquals(current, mergeTodoState(current, todoState(4)))
+    }
+
+    @Test
+    fun `todo merge clears on null and next frame wins after clear`() {
+        assertNull(mergeTodoState(todoState(9), null))
+        val afterClear = todoState(1)
+        assertEquals(afterClear, mergeTodoState(null, afterClear))
+        assertNull(mergeTodoState(null, null))
     }
 }

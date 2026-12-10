@@ -211,6 +211,9 @@ import com.hermesandroid.relay.ui.components.ChatGitWorkspaceRail
 import com.hermesandroid.relay.ui.components.ChatGitWorkspaceSummary
 import com.hermesandroid.relay.ui.components.ChatFailureDetailsDialog
 import com.hermesandroid.relay.ui.components.ChatFailurePanel
+import com.hermesandroid.relay.ui.components.ChatTurnErrorCard
+import com.hermesandroid.relay.ui.components.ChatTodoCard
+import com.hermesandroid.relay.ui.components.ChatTurnPausedRow
 import com.hermesandroid.relay.viewmodel.ChatFailureRoute
 import com.hermesandroid.relay.viewmodel.ChatFailureNotice
 import com.hermesandroid.relay.viewmodel.scopedChatFailure
@@ -1008,6 +1011,9 @@ fun ChatScreen(
     val sessionArchivingSupported by chatViewModel.sessionArchivingSupported.collectAsState()
     val currentSessionId by chatViewModel.currentSessionId.collectAsState()
     val structuredChatFailure by chatViewModel.chatFailure.collectAsState()
+    val structuredTurnError by chatViewModel.turnErrorState.collectAsState()
+    val todoState by chatViewModel.todoState.collectAsState()
+    val turnErrorUriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val preparingGatewaySessionId by chatViewModel.gatewayPreparingSessionId.collectAsState()
     val gatewaySocketState by chatViewModel.gatewaySocketState.collectAsState()
     val preparingGatewaySession = isStreaming && currentSessionId != null &&
@@ -4640,25 +4646,39 @@ fun ChatScreen(
                         stringResource(R.string.chat_failure_route_api)
                     null -> ""
                 }
-                ChatFailurePanel(
-                    failure = displayFailure,
-                    routeLabel = failureRouteLabel,
-                    onDetails = { showChatFailureDetails = true },
-                    onRetry = {
-                        if (!supervised || supervisedPolicy.capabilities.retryResponse) {
-                            // History-load failures (#809) retry by
-                            // re-opening the conversation; only failed
-                            // turns re-send the last message.
-                            if (chatViewModel.isHistoryLoadFailure(failure)) {
-                                chatViewModel.retryHistoryLoad()
-                            } else {
-                                chatViewModel.retryLastMessage()
+                val structuredFailure = structuredTurnError
+                when {
+                    structuredFailure?.paused == true -> ChatTurnPausedRow()
+                    structuredFailure != null && !supervised -> ChatTurnErrorCard(
+                        failure = structuredFailure,
+                        onRetry = chatViewModel::retryTurnFromErrorCard,
+                        onDismiss = chatViewModel::dismissChatFailure,
+                        onSwitchModel = chatViewModel::switchModelFromTurnError,
+                        onUseCredits = chatViewModel::useCreditsFromTurnError,
+                        onOpenBillingUrl = { url ->
+                            runCatching { turnErrorUriHandler.openUri(url) }
+                        },
+                    )
+                    else -> ChatFailurePanel(
+                        failure = displayFailure,
+                        routeLabel = failureRouteLabel,
+                        onDetails = { showChatFailureDetails = true },
+                        onRetry = {
+                            if (!supervised || supervisedPolicy.capabilities.retryResponse) {
+                                // History-load failures (#809) retry by
+                                // re-opening the conversation; only failed
+                                // turns re-send the last message.
+                                if (chatViewModel.isHistoryLoadFailure(failure)) {
+                                    chatViewModel.retryHistoryLoad()
+                                } else {
+                                    chatViewModel.retryLastMessage()
+                                }
                             }
-                        }
-                    },
-                    onDismiss = chatViewModel::dismissChatFailure,
-                    showDetails = !supervised || supervisedVisibility.showTechnicalRoute,
-                )
+                        },
+                        onDismiss = chatViewModel::dismissChatFailure,
+                        showDetails = !supervised || supervisedVisibility.showTechnicalRoute,
+                    )
+                }
                 if (showChatFailureDetails) {
                     ChatFailureDetailsDialog(
                         failure = displayFailure,
@@ -4713,6 +4733,7 @@ fun ChatScreen(
                     )
                 }
             }
+            ChatTodoCard(state = todoState)
 
             ChatInputBar(
                 busyAction = effectiveBusyAction.takeIf { isStreaming },

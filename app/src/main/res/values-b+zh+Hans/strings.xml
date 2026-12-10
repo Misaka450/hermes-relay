@@ -3048,6 +3048,7 @@
     <string name="chat_slash_resume">恢复之前的会话</string>
     <string name="chat_slash_background">在后台运行提示</string>
     <string name="chat_slash_btw">使用会话上下文的附带问题</string>
+    <string name="gateway_cron_changed_hint">服务器上的定时任务已变更 — 重新打开「管理」即可刷新</string>
     <string name="chat_slash_queue_label">为下一轮排队提示</string>
     <string name="chat_slash_approve">批准待处理的命令</string>
     <string name="chat_slash_deny">拒绝待处理的命令</string>

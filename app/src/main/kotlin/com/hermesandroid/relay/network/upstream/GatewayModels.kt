@@ -157,6 +157,44 @@ data class GatewaySessionProject(
     val primaryPath: String?,
 )
 
+/**
+ * One upstream todo item (`tools.todo_tool`): the server emits these as open
+ * `{id, content, status, parent?}` dictionaries, so the client model stays
+ * tolerant — unknown keys are ignored and missing ones fall back to the same
+ * defaults the server uses (`pending` status, synthesized content).
+ */
+data class GatewayTodo(
+    val id: String?,
+    val text: String,
+    val status: String,
+    /** Parent todo id, when the server groups nested items. */
+    val parent: String? = null,
+) {
+    /** True once this item is finished (completed or cancelled). */
+    val isDone: Boolean get() = status == STATUS_COMPLETED || status == STATUS_CANCELLED
+
+    companion object {
+        const val STATUS_PENDING = "pending"
+        const val STATUS_IN_PROGRESS = "in_progress"
+        const val STATUS_COMPLETED = "completed"
+        const val STATUS_CANCELLED = "cancelled"
+        val VALID_STATUSES = setOf(STATUS_PENDING, STATUS_IN_PROGRESS, STATUS_COMPLETED, STATUS_CANCELLED)
+    }
+}
+
+/**
+ * Full todo snapshot (`TodoState` in contracts/sessions.py, `TodoUpdatedPayload`
+ * in contracts/events.py). [revision] is the server's monotonic counter —
+ * clients use it to drop late/out-of-order frames.
+ */
+data class GatewayTodoState(
+    val todos: List<GatewayTodo>,
+    val revision: Int,
+) {
+    /** Items the user can count as finished for the `x/y` header. */
+    val completedCount: Int get() = todos.count { it.status == GatewayTodo.STATUS_COMPLETED }
+}
+
 /** Result of reattaching Android to an existing durable Gateway session. */
 data class GatewaySessionRecovery(
     val storedSessionId: String,
@@ -168,10 +206,66 @@ data class GatewaySessionRecovery(
     /** Non-null only when subsequent turn events are bound to [GatewayTurnCallbacks]. */
     val handle: ActiveTurnHandle?,
     val autoContinue: GatewayAutoContinue? = null,
+    /** Authoritative todo snapshot attached to the resume payload, when present. */
+    val todoState: GatewayTodoState? = null,
 ) {
     /** Whether upstream still owes this client live turn events. */
     val hasPendingWork: Boolean
         get() = running || queued != null || autoContinue != null
+}
+
+/**
+ * Window-plan allowance gauge (`PlanGauge` in contracts/common.py): the
+ * fraction of a plan window already used, in basis points, plus when the
+ * window resets. Shown as a quota meter when present.
+ */
+data class GatewayPlanGauge(
+    val id: String = "",
+    val label: String = "",
+    val usedBp: Int? = null,
+    val resetsAtMs: Long? = null,
+)
+
+/** One `/background` or `/btw` side-agent completion (contracts/events.py). */
+data class GatewaySideAgentComplete(
+    /** Wire kind: `background` or `btw`. */
+    val kind: String,
+    val taskId: String,
+    val text: String,
+    /** The original side question (`btw` only; `/background` leaves it null). */
+    val question: String? = null,
+    /** Owning stored session, stamped by the client on the idle path. */
+    val storedSessionId: String? = null,
+    val profile: String? = null,
+) {
+    companion object {
+        const val KIND_BACKGROUND = "background"
+        const val KIND_BTW = "btw"
+    }
+}
+
+/** Which server-owned catalog a `*.changed` watcher signal invalidates. */
+enum class GatewayChangeKind { CRON, PROJECTS, PLATFORMS, PAIRING, SKILLS }
+
+/**
+ * `cron.changed` / `projects.changed` / `platforms.changed` /
+ * `pairing.changed` / `skills.changed` watcher signal (contracts/events.py
+ * `ChangeSignalPayload` — `{}` on legacy gateways). [profiles] /
+ * [profileSeqs] carry the incremental shape for `projects.changed`; an empty
+ * [profiles] with [fullRefresh] means "re-read everything".
+ */
+data class GatewayChangeSignal(
+    val kind: GatewayChangeKind,
+    val profiles: List<String> = emptyList(),
+    val profileSeqs: Map<String, Long> = emptyMap(),
+    val fullRefresh: Boolean = false,
+)
+
+/** Idle-session events that arrive between turns on the exact live session. */
+sealed interface GatewaySessionNoticeEvent {
+    data class Usage(val usageInfo: UsageInfo?) : GatewaySessionNoticeEvent
+    data class Notice(val message: String) : GatewaySessionNoticeEvent
+    data class SideAgent(val complete: GatewaySideAgentComplete) : GatewaySessionNoticeEvent
 }
 
 /** A detached sibling turn reached its terminal event on the shared Gateway socket. */
@@ -693,10 +787,107 @@ data class GatewaySessionModel(
     val fast: Boolean? = null,
 )
 
+/**
+ * One usage-limit escape hatch from the server `UsageLimit.suggestions`
+ * contract (events.py `UsageLimitSuggestion`): an alternate model the user
+ * can switch to. [note] is the server's pricing note (`free`/`included`).
+ */
+data class GatewayUsageLimitSuggestion(
+    val model: String,
+    val label: String,
+    val note: String,
+    /** Authenticated provider slug; the server defaults this to `nous`. */
+    val provider: String = "nous",
+)
+
+/**
+ * `UsageLimit.credits` (events.py `UsageLimitCredits`): the `action` drives
+ * the credits branch of the error card — `use_credits`,
+ * `add_credits`, or `add_credits_and_keep_going`.
+ */
+data class GatewayUsageLimitCredits(
+    val action: String,
+)
+
+/**
+ * `ErrorSurface.usage_limit` (events.py `UsageLimit`): the quota window that
+ * produced the failure. [resetsAtMs] is epoch milliseconds (nullable).
+ */
+data class GatewayUsageLimit(
+    val gaugeId: String,
+    val scope: String,
+    val limitName: String,
+    val resetsAtMs: Long?,
+    val message: String,
+    val suggestions: List<GatewayUsageLimitSuggestion> = emptyList(),
+    val credits: GatewayUsageLimitCredits? = null,
+    val currentModel: String = "",
+)
+
+/**
+ * `ErrorSurface` (events.py): the layered, classified failure the server puts
+ * on `message.complete` / `error` frames. [resetsAt] is epoch seconds
+ * (nullable); [usageLimit] carries the quota detail when present.
+ */
+data class GatewayErrorSurface(
+    val layer: String,
+    val code: String,
+    val retryable: Boolean,
+    val provider: String? = null,
+    val model: String? = null,
+    val resetsAt: Double? = null,
+    val billingUrl: String? = null,
+    val orgId: String? = null,
+    val usageLimit: GatewayUsageLimit? = null,
+)
+
+/**
+ * `BillingBlock` (events.py): typed billing failure delivered on
+ * `message.complete` when the provider refuses for billing reasons.
+ */
+data class GatewayBillingBlock(
+    val provider: String,
+    val providerLabel: String,
+    val model: String,
+    val billingUrl: String?,
+    val message: String,
+    val isNous: Boolean = false,
+    val unverified: Boolean? = null,
+)
+
+/**
+ * `PersistedTurn` (events.py): server acknowledgement of durable transcript
+ * rows. `complete == true` means the turn was fully persisted and must never
+ * be retried (that would double-deliver the user message); a missing or
+ * partial acknowledgement is not proof of non-persistence.
+ */
+data class GatewayPersistedTurn(
+    val rowIds: List<Int> = emptyList(),
+    val complete: Boolean,
+    val userRowId: Int? = null,
+    val finalAssistantRowId: Int? = null,
+    val userRowIds: List<Int>? = null,
+    val submissionId: String? = null,
+)
+
 /** Structured terminal failure carried by Gateway `message.complete`. */
 data class GatewayTurnFailure(
     val error: String,
     val recoverable: Boolean,
+    /** Classified failure detail (`error_surface`); null on plain failures. */
+    val errorSurface: GatewayErrorSurface? = null,
+    /** Typed billing refusal (`billing`); null unless the server sent one. */
+    val billing: GatewayBillingBlock? = null,
+    /** Durable-persistence acknowledgement (`persisted_turn`); null when absent. */
+    val persistedTurn: GatewayPersistedTurn? = null,
+    /** Server flagged this as a partial (incomplete-text) failure. */
+    val partial: Boolean? = null,
+    /** Turn was interrupted but will resume; the UI shows a paused row, not an error card. */
+    val paused: Boolean? = null,
+    /** Server `failure_reason` classification, when sent. */
+    val failureReason: String? = null,
+    /** Server `warning` text, when sent. */
+    val warning: String? = null,
 )
 
 /** Result of the gateway `config.get {key:"reasoning"}` RPC. */
@@ -785,6 +976,31 @@ class GatewayTurnCallbacks(
     val onNoticeShow: (GatewayAgentNotice) -> Unit = { _ -> },
     /** Exact-key dismissal for an upstream notice. */
     val onNoticeClear: (key: String) -> Unit = { _ -> },
+    /**
+     * `todo.updated` (and the `todos`/`revision` merged into `tool.complete`):
+     * a full task-list snapshot after a todo tool ran. Default no-op so
+     * non-gateway/legacy constructors don't need to provide it; the gateway
+     * client `dispatchOn` still wraps it onto the main thread.
+     */
+    val onTodoUpdated: (GatewayTodoState) -> Unit = { _ -> },
+    /**
+     * Mid-turn `session.usage` tick (contracts/events.py `SessionUsagePayload`):
+     * the same `usage` object `message.complete` carries, sent after every API
+     * call and at turn end. Feeds the live usage/context meters; the final
+     * `message.complete` value stays authoritative. Default no-op.
+     */
+    val onSessionUsage: (UsageInfo?) -> Unit = { _ -> },
+    /**
+     * `notice` one-liner (contracts/events.py `NoticePayload{message}` —
+     * capability-refresh hint after a model switch). Unkeyed and transient,
+     * unlike the sticky `notification.show` channel. Default no-op.
+     */
+    val onNotice: (message: String) -> Unit = { _ -> },
+    /**
+     * `/background` or `/btw` side-agent completion on this turn's session
+     * (`SideAgentCompletePayload`). Default no-op.
+     */
+    val onSideAgentComplete: (GatewaySideAgentComplete) -> Unit = { _ -> },
     /**
      * The Gateway authoritatively refused `prompt.submit` before a model turn
      * began. The composed user row remains local and retryable; callers must

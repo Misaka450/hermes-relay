@@ -133,6 +133,10 @@ class GatewayEventMapperTest {
         val statusClears = mutableListOf<String>()
         val notices = mutableListOf<GatewayAgentNotice>()
         val noticeClears = mutableListOf<String>()
+        val todoStates = mutableListOf<GatewayTodoState>()
+        val sessionUsages = mutableListOf<UsageInfo?>()
+        val noticeLines = mutableListOf<String>()
+        val sideAgentCompletes = mutableListOf<GatewaySideAgentComplete>()
         val sessionIds = mutableListOf<String>()
         var starts = 0
         var turnCompletes = 0
@@ -172,6 +176,10 @@ class GatewayEventMapperTest {
             onStatusClear = { statusClears += it },
             onNoticeShow = { notices += it },
             onNoticeClear = { noticeClears += it },
+            onTodoUpdated = { todoStates += it },
+            onSessionUsage = { sessionUsages += it },
+            onNotice = { noticeLines += it },
+            onSideAgentComplete = { sideAgentCompletes += it },
             onSubmitRejected = { submitRejections += it },
         )
     }
@@ -263,6 +271,98 @@ class GatewayEventMapperTest {
 
         assertTrue(r.notices.isEmpty())
         assertTrue(r.noticeClears.isEmpty())
+    }
+
+    @Test
+    fun `session usage tick maps nested usage with cost and plan gauge`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+
+        mapper.onEvent(
+            "session.usage",
+            obj(
+                """{"usage":{"input":1200,"output":300,"total":1500,""" +
+                    """"cost_usd":0.042,"cost_status":"estimated",""" +
+                    """"plan_gauge":{"id":"nous","label":"Nous allowance","used_bp":3750,"resets_at_ms":1893456000000},""" +
+                    """"cache_warm_until":1893456000.0,"context_used":1500,"context_max":200000}}""",
+            ),
+        )
+
+        val usage = r.sessionUsages.single()
+        assertEquals(1200, usage?.resolvedInputTokens)
+        assertEquals(300, usage?.resolvedOutputTokens)
+        assertEquals(1500, usage?.resolvedTotalTokens)
+        assertEquals(0.042, usage?.costUsd)
+        assertEquals("estimated", usage?.costStatus)
+        assertEquals("nous", usage?.planGauge?.id)
+        assertEquals(3750, usage?.planGauge?.usedBp)
+        assertEquals(1893456000000L, usage?.planGauge?.resetsAtMs)
+        assertEquals(1893456000.0, usage?.cacheWarmUntil)
+        assertEquals(1500, usage?.contextUsed)
+        assertEquals(200000, usage?.contextMax)
+    }
+
+    @Test
+    fun `session usage tick without usage object stays null tick`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+
+        mapper.onEvent("session.usage", obj("""{"input":5}"""))
+
+        assertEquals(listOf<UsageInfo?>(null), r.sessionUsages)
+    }
+
+    @Test
+    fun `unkeyed notice trims and drops blanks`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+
+        mapper.onEvent("notice", obj("""{"message":"  Capabilities refreshed  "}"""))
+        mapper.onEvent("notice", obj("""{"message":"   "}"""))
+        mapper.onEvent("notice", obj("""{}"""))
+
+        assertEquals(listOf("Capabilities refreshed"), r.noticeLines)
+    }
+
+    @Test
+    fun `background and btw completes map kind task and question`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+
+        mapper.onEvent(
+            "background.complete",
+            obj("""{"task_id":"bg-1","text":"Research done"}"""),
+        )
+        mapper.onEvent(
+            "btw.complete",
+            obj("""{"task_id":"btw-2","text":"Short answer","question":"What about X?"}"""),
+        )
+        mapper.onEvent("btw.complete", obj("""{"text":"no task id"}"""))
+
+        assertEquals(2, r.sideAgentCompletes.size)
+        assertEquals(GatewaySideAgentComplete.KIND_BACKGROUND, r.sideAgentCompletes[0].kind)
+        assertEquals("bg-1", r.sideAgentCompletes[0].taskId)
+        assertEquals("Research done", r.sideAgentCompletes[0].text)
+        assertNull(r.sideAgentCompletes[0].question)
+        assertEquals(GatewaySideAgentComplete.KIND_BTW, r.sideAgentCompletes[1].kind)
+        assertEquals("What about X?", r.sideAgentCompletes[1].question)
+    }
+
+    @Test
+    fun `change signals parse kinds profiles and seqs`() {
+        assertEquals(
+            GatewayChangeKind.CRON,
+            GatewayEventMapper.parseChangeSignal("cron.changed", obj("{}"))?.kind,
+        )
+        val projects = GatewayEventMapper.parseChangeSignal(
+            "projects.changed",
+            obj("""{"profiles":["work"],"profile_seqs":{"work":7}}"""),
+        )
+        assertEquals(GatewayChangeKind.PROJECTS, projects?.kind)
+        assertEquals(listOf("work"), projects?.profiles)
+        assertEquals(mapOf("work" to 7L), projects?.profileSeqs)
+        assertEquals(false, projects?.fullRefresh)
+        assertNull(GatewayEventMapper.parseChangeSignal("groups.changed", obj("{}")))
     }
 
     @Test
@@ -449,7 +549,10 @@ class GatewayEventMapperTest {
 
         assertEquals(listOf("partial answer"), r.textDeltas)
         assertEquals(listOf("error" to "provider failed"), r.statusUpdates)
-        assertEquals(listOf(GatewayTurnFailure("provider failed", recoverable = true)), r.failures)
+        assertEquals(
+            listOf(GatewayTurnFailure("provider failed", recoverable = true, partial = true)),
+            r.failures,
+        )
         assertEquals(1, r.completes)
         assertTrue(mapper.turnEnded)
     }
@@ -468,6 +571,162 @@ class GatewayEventMapperTest {
         assertEquals(listOf("error" to "agent build failed"), r.statusUpdates)
         assertEquals(listOf(GatewayTurnFailure("agent build failed", recoverable = true)), r.failures)
         assertEquals(1, r.completes)
+    }
+
+    @Test
+    fun `usage limit complete parses error surface suggestions and credits`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "message.complete",
+            obj(
+                """{"status":"error","error":"Usage limit reached","recoverable":false,
+                "error_surface":{"layer":"provider","code":"usage_limit","retryable":false,
+                  "provider":"nous","model":"gpt-5","resets_at":1893456000.0,
+                  "billing_url":"https://example.com/billing","org_id":"org-1",
+                  "usage_limit":{"gauge_id":"g1","scope":"daily","limit_name":"requests",
+                    "resets_at_ms":1893456000000,"message":"Daily limit",
+                    "suggestions":[{"model":"deepseek-chat","label":"DeepSeek Chat","note":"free"}],
+                    "credits":{"action":"use_credits"},"current_model":"gpt-5"}},
+                "persisted_turn":{"row_ids":[1,2],"complete":true,"user_row_id":1,
+                  "final_assistant_row_id":2,"submission_id":"sub-1"},
+                "partial":true,"failure_reason":"usage_limit","warning":"heads up"}""",
+            ),
+        )
+        val failure = r.failures.single()
+        assertEquals("Usage limit reached", failure.error)
+        assertFalse(failure.recoverable)
+        val surface = requireNotNull(failure.errorSurface)
+        assertEquals("provider", surface.layer)
+        assertEquals("usage_limit", surface.code)
+        assertFalse(surface.retryable)
+        assertEquals("nous", surface.provider)
+        assertEquals("gpt-5", surface.model)
+        assertEquals(1893456000.0, surface.resetsAt)
+        assertEquals("https://example.com/billing", surface.billingUrl)
+        assertEquals("org-1", surface.orgId)
+        val limit = requireNotNull(surface.usageLimit)
+        assertEquals("g1", limit.gaugeId)
+        assertEquals("daily", limit.scope)
+        assertEquals("requests", limit.limitName)
+        assertEquals(1893456000000L, limit.resetsAtMs)
+        assertEquals("Daily limit", limit.message)
+        assertEquals("gpt-5", limit.currentModel)
+        assertEquals(
+            listOf(GatewayUsageLimitSuggestion("deepseek-chat", "DeepSeek Chat", "free", "nous")),
+            limit.suggestions,
+        )
+        assertEquals(GatewayUsageLimitCredits("use_credits"), limit.credits)
+        val persisted = requireNotNull(failure.persistedTurn)
+        assertEquals(listOf(1, 2), persisted.rowIds)
+        assertTrue(persisted.complete)
+        assertEquals(1, persisted.userRowId)
+        assertEquals(2, persisted.finalAssistantRowId)
+        assertEquals("sub-1", persisted.submissionId)
+        assertEquals(true, failure.partial)
+        assertEquals(null, failure.paused)
+        assertEquals("usage_limit", failure.failureReason)
+        assertEquals("heads up", failure.warning)
+    }
+
+    @Test
+    fun `credits add action surfaces on usage limit`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "message.complete",
+            obj(
+                """{"status":"error","error":"Out of credits",
+                "error_surface":{"layer":"provider","code":"usage_limit","retryable":false,
+                  "billing_url":"https://example.com/add-credits",
+                  "usage_limit":{"gauge_id":"g2","scope":"all","limit_name":"credits",
+                    "resets_at_ms":null,"message":"No credits left","suggestions":[],
+                    "credits":{"action":"add_credits_and_keep_going"}}}}""",
+            ),
+        )
+        val failure = r.failures.single()
+        val limit = requireNotNull(failure.errorSurface?.usageLimit)
+        assertEquals("add_credits_and_keep_going", limit.credits?.action)
+        assertEquals("https://example.com/add-credits", failure.errorSurface?.billingUrl)
+        assertNull(limit.resetsAtMs)
+    }
+
+    @Test
+    fun `billing block complete parses typed billing failure`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "message.complete",
+            obj(
+                """{"status":"error","error":"Billing declined",
+                "billing":{"provider":"nous","provider_label":"Nous Portal","model":"gpt-5",
+                  "billing_url":"https://example.com/billing","is_nous":true,
+                  "message":"Card declined","unverified":false}}""",
+            ),
+        )
+        val billing = requireNotNull(r.failures.single().billing)
+        assertEquals("nous", billing.provider)
+        assertEquals("Nous Portal", billing.providerLabel)
+        assertEquals("gpt-5", billing.model)
+        assertEquals("https://example.com/billing", billing.billingUrl)
+        assertTrue(billing.isNous)
+        assertEquals(false, billing.unverified)
+        assertEquals("Card declined", billing.message)
+    }
+
+    @Test
+    fun `persisted turn incomplete keeps failure retryable surface`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "message.complete",
+            obj(
+                """{"status":"error","error":"provider dropped","recoverable":true,
+                "error_surface":{"layer":"provider","code":"unavailable","retryable":true},
+                "persisted_turn":{"row_ids":[],"complete":false}}""",
+            ),
+        )
+        val failure = r.failures.single()
+        assertTrue(failure.recoverable)
+        assertEquals(true, failure.errorSurface?.retryable)
+        assertEquals(false, failure.persistedTurn?.complete)
+    }
+
+    @Test
+    fun `error event with surface routes structured failure and plain error`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "error",
+            obj(
+                """{"message":"rate limited","code":"usage_limit",
+                "error_surface":{"layer":"provider","code":"usage_limit","retryable":true,
+                  "usage_limit":{"gauge_id":"g3","scope":"daily","limit_name":"requests",
+                    "resets_at_ms":null,"message":"Slow down","suggestions":[
+                      {"model":"kimi","label":"Kimi","note":"included","provider":"moonshot"}]}}}""",
+            ),
+        )
+        assertEquals(listOf("rate limited"), r.errors)
+        val failure = r.failures.single()
+        assertEquals("rate limited", failure.error)
+        assertTrue(failure.recoverable)
+        assertEquals(
+            listOf(GatewayUsageLimitSuggestion("kimi", "Kimi", "included", "moonshot")),
+            failure.errorSurface?.usageLimit?.suggestions,
+        )
+    }
+
+    @Test
+    fun `paused complete surfaces failure without error status`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "message.complete",
+            obj("""{"status":"complete","text":"working","paused":true}"""),
+        )
+        assertTrue(r.statusUpdates.isEmpty())
+        val failure = r.failures.single()
+        assertEquals(true, failure.paused)
     }
 
     @Test
@@ -1281,5 +1540,96 @@ class GatewayEventMapperTest {
         // tool events with null payload on a shared mapper
         mapper.onEvent("tool.start", null)
         mapper.onEvent("tool.complete", null)
+    }
+
+    // --- PLAN A2: todo.updated + tool.complete merged todos ---
+
+    @Test
+    fun `todo updated frame parses items with text fallback and status normalization`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "todo.updated",
+            obj(
+                """{"todos":[
+                  {"id":"t1","content":"first task","status":"in_progress","parent":"p1"},
+                  {"id":"t2","text":"second task","status":"completed"},
+                  {"id":" t3 ","text":"third task","status":"weird"},
+                  {"text":"  ","content":"fourth task"},
+                  "not-an-object"
+                ],"revision":7,"unknown_key":"ignored"}""",
+            ),
+        )
+        val state = r.todoStates.single()
+        assertEquals(7, state.revision)
+        assertEquals(
+            listOf(
+                GatewayTodo(id = "t1", text = "first task", status = "in_progress", parent = "p1"),
+                GatewayTodo(id = "t2", text = "second task", status = "completed"),
+                GatewayTodo(id = "t3", text = "third task", status = "pending"),
+                GatewayTodo(id = null, text = "fourth task", status = "pending"),
+            ),
+            state.todos,
+        )
+        assertEquals(1, state.completedCount)
+    }
+
+    @Test
+    fun `todo updated ignores malformed payloads and unused store marker`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        // Server's unused-store marker: empty list at revision 0.
+        mapper.onEvent("todo.updated", obj("""{"todos":[],"revision":0}"""))
+        // Missing or unparseable revision.
+        mapper.onEvent("todo.updated", obj("""{"todos":[{"text":"x"}]}"""))
+        mapper.onEvent("todo.updated", obj("""{"todos":[{"text":"x"}],"revision":"soon"}"""))
+        // Negative revision and non-array todos.
+        mapper.onEvent("todo.updated", obj("""{"todos":[{"text":"x"}],"revision":-1}"""))
+        mapper.onEvent("todo.updated", obj("""{"todos":{},"revision":1}"""))
+        // Null payload.
+        mapper.onEvent("todo.updated", null)
+        assertTrue(r.todoStates.isEmpty())
+        // A real clear: empty list at revision >= 1 still parses.
+        mapper.onEvent("todo.updated", obj("""{"todos":[],"revision":3}"""))
+        assertEquals(3, r.todoStates.single().revision)
+        assertTrue(r.todoStates.single().todos.isEmpty())
+    }
+
+    @Test
+    fun `tool complete merges its todos even without a resolvable tool id`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "tool.complete",
+            obj(
+                """{"tool_id":"todo-1","name":"todo","todos":[
+                  {"id":"t1","content":"task one","status":"pending"}
+                ],"revision":2}""",
+            ),
+        )
+        val state = r.todoStates.single()
+        assertEquals(2, state.revision)
+        assertEquals(
+            listOf(GatewayTodo(id = "t1", text = "task one", status = "pending")),
+            state.todos,
+        )
+        // No todos on the frame: no todo callback (tool lifecycle untouched).
+        mapper.onEvent("tool.complete", obj("""{"tool_id":"todo-2","name":"todo"}"""))
+        assertEquals(1, r.todoStates.size)
+        assertEquals(listOf("todo-1" to null, "todo-2" to null), r.toolDones)
+    }
+
+    @Test
+    fun `parseTodoState seeds the snapshot todo_state shape`() {
+        // Snapshot/resume results carry todo_state with the same todos/revision
+        // shape; applySessionResultInfo seeds from it via this parser.
+        val parsed = GatewayEventMapper.parseTodoState(
+            obj("""{"todos":[{"content":"seeded","status":"in_progress"}],"revision":5}"""),
+        )
+        assertEquals(5, parsed?.revision)
+        assertEquals("seeded", parsed?.todos?.single()?.text)
+        assertNull(GatewayEventMapper.parseTodoState(null))
+        assertNull(GatewayEventMapper.parseTodoState(obj("""{"todos":[],"revision":0}""")))
+        assertNull(GatewayEventMapper.parseTodoState(obj("""{"revision":2}""")))
     }
 }
