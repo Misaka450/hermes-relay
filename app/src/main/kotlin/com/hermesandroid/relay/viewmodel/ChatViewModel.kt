@@ -117,6 +117,7 @@ import com.hermesandroid.relay.network.upstream.GatewayChangeSignal
 import com.hermesandroid.relay.network.upstream.GatewaySessionNoticeEvent
 import com.hermesandroid.relay.network.upstream.GatewayPlanGauge
 import com.hermesandroid.relay.network.upstream.GatewaySideAgentComplete
+import com.hermesandroid.relay.network.upstream.GatewaySessionControlSnapshot
 import com.hermesandroid.relay.network.upstream.GatewayTodoState
 import com.hermesandroid.relay.network.upstream.GatewayTurnCallbacks
 import com.hermesandroid.relay.network.upstream.GatewayTurnFailure
@@ -339,6 +340,26 @@ internal fun mergeTodoState(
 ): GatewayTodoState? {
     if (incoming == null) return null
     if (current != null && incoming.revision < current.revision) return current
+    return incoming
+}
+
+/**
+ * Merge a session-control snapshot under its hash-revision guard: unlike
+ * todos the revision is a content hash (`""` when the server holds no
+ * control state), not a counter. An equal hash repeats the same visible
+ * state (e.g. the seed read racing the first `session.control.update`
+ * frame), so re-applying is a no-op; a different hash is by construction
+ * newer state and wins. A snapshot with no goal/loop/heartbeat section is
+ * the server's cleared marker and collapses to null so the card unmounts.
+ * A null [incoming] clears outright (session switched / cleared).
+ */
+internal fun mergeSessionControl(
+    current: GatewaySessionControlSnapshot?,
+    incoming: GatewaySessionControlSnapshot?,
+): GatewaySessionControlSnapshot? {
+    if (incoming == null) return null
+    if (!incoming.hasAnyControl) return null
+    if (current != null && incoming.revision == current.revision) return current
     return incoming
 }
 
@@ -3047,6 +3068,9 @@ class ChatViewModel : ViewModel() {
                 is GatewaySessionNoticeEvent.Notice -> {
                     if (isCurrent) showGatewayNoticeLine(event.message)
                 }
+                is GatewaySessionNoticeEvent.SessionControl -> {
+                    if (isCurrent) applySessionControl(event.control)
+                }
                 is GatewaySessionNoticeEvent.SideAgent ->
                     showSideAgentComplete(event.complete, sessionId)
             }
@@ -3492,6 +3516,7 @@ class ChatViewModel : ViewModel() {
             onSideAgentComplete = ::showSideAgentCompleteTurn,
             onNoticeShow = ::showGatewayNotice,
             onTodoUpdated = { state -> applyTodoState(state) },
+            onSessionControl = { control -> applySessionControl(control) },
                         onNoticeClear = ::clearGatewayNotice,
         )
         return GatewayInboundTurnRegistration(
@@ -3966,6 +3991,59 @@ class ChatViewModel : ViewModel() {
      */
     private fun applyTodoState(state: GatewayTodoState?) {
         _todoState.value = mergeTodoState(_todoState.value, state)
+    }
+
+    /**
+     * Latest persisted goal/loop/heartbeat snapshot (`session.control.update`
+     * frames + `session.control.read` seeds + action replies). Strictly
+     * per-session like [_todoState]: the hash guard in [applySessionControl]
+     * makes duplicate frames idempotent, and every session switch / new /
+     * clear resets it to null.
+     */
+    private val _sessionControl = MutableStateFlow<GatewaySessionControlSnapshot?>(null)
+    val sessionControl: StateFlow<GatewaySessionControlSnapshot?> = _sessionControl.asStateFlow()
+
+    /** True while a `session.control` action RPC is in flight (disables card buttons). */
+    private val _sessionControlBusy = MutableStateFlow(false)
+    val sessionControlBusy: StateFlow<Boolean> = _sessionControlBusy.asStateFlow()
+
+    private fun applySessionControl(snapshot: GatewaySessionControlSnapshot?) {
+        _sessionControl.value = mergeSessionControl(_sessionControl.value, snapshot)
+    }
+
+    /**
+     * Run one allowlisted control action on the live session (`goal.pause`,
+     * `subgoal.add`, …). The result's snapshot lands via `_serverSessionControl`;
+     * surfaces the dispatch envelope text (message/output/notice/display, in
+     * that order) as a transient notice, falling back to the raw error.
+     */
+    fun sessionControlAction(action: String, text: String? = null, index: Int? = null) {
+        val gateway = gatewayClient ?: return
+        if (_sessionControlBusy.value) return
+        _sessionControlBusy.value = true
+        viewModelScope.launch {
+            try {
+                val result = gateway.sessionControlAction(action, text, index)
+                val parsed = result.getOrNull()
+                val error = result.exceptionOrNull()
+                if (parsed != null) {
+                    applySessionControl(parsed.control)
+                    val line = listOf(
+                        parsed.dispatchMessage,
+                        parsed.dispatchOutput,
+                        parsed.dispatchNotice,
+                        parsed.dispatchDisplay,
+                    ).firstOrNull { !it.isNullOrBlank() }
+                    if (line != null) UiMessageBus.post(text = line)
+                } else if (error != null) {
+                    UiMessageBus.post(
+                        text = "Hermes refused that control action: ${error.message ?: action}",
+                    )
+                }
+            } finally {
+                _sessionControlBusy.value = false
+            }
+        }
     }
 
     /** Server slash-command catalog (`commands.catalog`) — 4th allCommands source. */
@@ -4856,6 +4934,14 @@ class ChatViewModel : ViewModel() {
                 }
             }
             launch {
+                // session-control seed (read reply / action result): same hash
+                // guard as live frames so a stale seed can't rewind the card.
+                client.serverSessionControl.collect { seeded ->
+                    if (gatewayClient !== client) return@collect
+                    applySessionControl(seeded)
+                }
+            }
+            launch {
                 // Hermes 1.0 owner queue snapshot (pending admissions +
                 // queue_held): the authority for the Phase-B gate, the
                 // paused banner, and local↔server queue reconciliation.
@@ -5488,6 +5574,8 @@ class ChatViewModel : ViewModel() {
                 _contextWindow.value = null
                 _planGauge.value = null
                 _todoState.value = null
+                _sessionControl.value = null
+
                 _yoloEnabled.value = null
                 _fastEnabled.value = null
                 resetApprovalModeState()
@@ -5796,6 +5884,8 @@ class ChatViewModel : ViewModel() {
         _contextWindow.value = null
         _planGauge.value = null
         _todoState.value = null
+        _sessionControl.value = null
+
         _yoloEnabled.value = null
         _fastEnabled.value = null
         resetApprovalModeState()
@@ -6491,6 +6581,8 @@ class ChatViewModel : ViewModel() {
             _contextWindow.value = null
             _planGauge.value = null
             _todoState.value = null
+            _sessionControl.value = null
+
             dismissPendingAskNotification()
             _pendingAsk.value = null
             _yoloEnabled.value = null
@@ -6534,6 +6626,8 @@ class ChatViewModel : ViewModel() {
                         _contextWindow.value = null
                 _planGauge.value = null
                         _todoState.value = null
+                        _sessionControl.value = null
+
                         dismissPendingAskNotification()
                         _pendingAsk.value = null
                         _yoloEnabled.value = null
@@ -6588,6 +6682,8 @@ class ChatViewModel : ViewModel() {
         _contextWindow.value = null
         _planGauge.value = null
         _todoState.value = null
+        _sessionControl.value = null
+
         dismissPendingAskNotification()
         _pendingAsk.value = null
         onSessionChanged?.invoke(null)
@@ -6631,6 +6727,8 @@ class ChatViewModel : ViewModel() {
         _contextWindow.value = null
         _planGauge.value = null
         _todoState.value = null
+        _sessionControl.value = null
+
         dismissPendingAskNotification()
         _pendingAsk.value = null
         onSessionChanged?.invoke(null)
@@ -6752,6 +6850,8 @@ class ChatViewModel : ViewModel() {
         _contextWindow.value = null
         _planGauge.value = null
         _todoState.value = null
+        _sessionControl.value = null
+
         dismissPendingAskNotification()
         _pendingAsk.value = null
         _yoloEnabled.value = null
@@ -9058,6 +9158,7 @@ class ChatViewModel : ViewModel() {
             onSideAgentComplete = ::showSideAgentCompleteTurn,
             onNoticeShow = ::showGatewayNotice,
             onTodoUpdated = { state -> applyTodoState(state) },
+            onSessionControl = { control -> applySessionControl(control) },
                         onNoticeClear = ::clearGatewayNotice,
         )
     }
@@ -11837,6 +11938,7 @@ class ChatViewModel : ViewModel() {
             onSideAgentComplete = ::showSideAgentCompleteTurn,
             onNoticeShow = ::showGatewayNotice,
                         onTodoUpdated = { state -> applyTodoState(state) },
+            onSessionControl = { control -> applySessionControl(control) },
                         onNoticeClear = ::clearGatewayNotice,
                         // Phase-B: the owner admitted this turn (queued follow-up);
                         // bind the admission id onto the still-pending local row

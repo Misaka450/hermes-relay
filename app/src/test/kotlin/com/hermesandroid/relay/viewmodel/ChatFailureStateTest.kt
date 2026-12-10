@@ -4,6 +4,8 @@ import com.hermesandroid.relay.diagnostics.DiagnosticCategory
 import com.hermesandroid.relay.diagnostics.DiagnosticSeverity
 import com.hermesandroid.relay.diagnostics.DiagnosticsLog
 import com.hermesandroid.relay.network.upstream.GatewayErrorSurface
+import com.hermesandroid.relay.network.upstream.GatewayGoalSnapshot
+import com.hermesandroid.relay.network.upstream.GatewaySessionControlSnapshot
 import com.hermesandroid.relay.network.upstream.GatewayPersistedTurn
 import com.hermesandroid.relay.network.upstream.GatewayTodo
 import com.hermesandroid.relay.network.upstream.GatewayTodoState
@@ -156,5 +158,34 @@ class ChatFailureStateTest {
         val afterClear = todoState(1)
         assertEquals(afterClear, mergeTodoState(null, afterClear))
         assertNull(mergeTodoState(null, null))
+    }
+
+    private fun controlSnapshot(revision: String) = GatewaySessionControlSnapshot(
+        goal = GatewayGoalSnapshot(title = "Ship it", status = "active", turnsUsed = 1, maxTurns = 5),
+        revision = revision,
+    )
+
+    @Test
+    fun `session control merge accepts first snapshot and new hashes`() {
+        val seeded = controlSnapshot("aaa")
+        assertEquals(seeded, mergeSessionControl(null, seeded))
+        val newer = controlSnapshot("bbb")
+        assertEquals(newer, mergeSessionControl(seeded, newer))
+    }
+
+    @Test
+    fun `session control merge keeps current on equal hash`() {
+        // Seed read racing the first update frame repeats the same state.
+        val current = controlSnapshot("aaa")
+        assertEquals(current, mergeSessionControl(current, controlSnapshot("aaa")))
+    }
+
+    @Test
+    fun `session control merge collapses cleared snapshot to null`() {
+        val cleared = GatewaySessionControlSnapshot(revision = "")
+        assertNull(mergeSessionControl(controlSnapshot("aaa"), cleared))
+        assertNull(mergeSessionControl(null, cleared))
+        assertNull(mergeSessionControl(controlSnapshot("aaa"), null))
+        assertNull(mergeSessionControl(null, null))
     }
 }

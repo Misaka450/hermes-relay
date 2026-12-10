@@ -404,6 +404,17 @@ class GatewayChatClient(
     val serverTodoState: StateFlow<GatewayTodoState?> = _serverTodoState.asStateFlow()
 
     /**
+     * Latest goal/loop/heartbeat snapshot (`session.control.update` frames
+     * and `session.control` action replies) for the bound session. Seeded
+     * from a session result's `control` key when present; otherwise the
+     * client fires one `session.control.read` after each session result so
+     * a control set from another client shows up here too. Cleared on every
+     * session-result apply so one session's card never paints over another's.
+     */
+    private val _serverSessionControl = MutableStateFlow<GatewaySessionControlSnapshot?>(null)
+    val serverSessionControl: StateFlow<GatewaySessionControlSnapshot?> = _serverSessionControl.asStateFlow()
+
+    /**
      * Latest owner-published queue snapshot (`pending` + `queue_held`) for the
      * bound session. Updated on every session result / `session.info` that
      * carries the fields; null until a snapshot with either field arrives.
@@ -1730,6 +1741,7 @@ class GatewayChatClient(
                 queued = queued,
                 autoContinue = autoContinue,
                 todoState = _serverTodoState.value,
+                sessionControl = _serverSessionControl.value,
                 pending = pendingAdmissions,
                 queueHeld = queuedHeld,
                 handle = (if (boundTurn?.ended == true) activeTurn else boundTurn)
@@ -3740,6 +3752,16 @@ class GatewayChatClient(
         _serverTodoState.value = GatewayEventMapper.parseTodoState(
             result["todo_state"] as? JsonObject,
         )
+        // Control snapshot usually does NOT ride session results: clear the
+        // prior session's card, seed from a `control` key when present, and
+        // otherwise fire one read to learn this session's goal/loop/heartbeat.
+        val controlSeed = GatewayEventMapper.parseSessionControlSnapshot(
+            result["control"] as? JsonObject,
+        )
+        _serverSessionControl.value = controlSeed
+        if (controlSeed == null) {
+            scope.launch { readSessionControlSeed() }
+        }
         applyQueueSnapshot(result)
         // Hermes 1.0 CanonicalSnapshot carries execution_generation at top level
         // and per pending prompt; capture it for generation-fenced controls.
@@ -3857,6 +3879,63 @@ class GatewayChatClient(
      * Acknowledge a turn the owner lost across a restart (`prompt.resolve_unknown`):
      * the owner only resumes FIFO once the client confirms; it never requeues.
      */
+    /**
+     * Fire-and-forget `session.control.read` used to seed [serverSessionControl]
+     * after a session result that carried no `control` key. Best-effort: any
+     * failure (legacy owner without the method, no live session) just leaves
+     * the flow cleared — the next `session.control.update` frame repopulates it.
+     */
+    private suspend fun readSessionControlSeed() {
+        readSessionControl().getOrNull()?.let { snapshot ->
+            _serverSessionControl.value = snapshot
+        }
+    }
+
+    /** `session.control.read` for the bound session; null snapshot on legacy owners. */
+    suspend fun readSessionControl(): Result<GatewaySessionControlSnapshot?> {
+        val sid = liveSessionId ?: return Result.failure(
+            GatewayRpcException("no live session for session.control.read"),
+        )
+        return rpc(
+            "session.control.read",
+            buildJsonObject { put("session_id", sid) },
+        ).map { GatewayEventMapper.parseSessionControlSnapshot(it["control"] as? JsonObject) }
+    }
+
+    /**
+     * Run one allowlisted control action (`goal.pause`, `subgoal.add`, …) on
+     * the bound session. Only non-null [text] / [index] are sent inside
+     * `args` — unknown keys answer `4001` on strict 1.0 owners. The result
+     * carries the exact resulting snapshot, which also lands in
+     * [serverSessionControl] so every collector stays in sync.
+     */
+    suspend fun sessionControlAction(
+        action: String,
+        text: String? = null,
+        index: Int? = null,
+    ): Result<GatewaySessionControlActionResult?> {
+        val sid = liveSessionId ?: return Result.failure(
+            GatewayRpcException("no live session for session.control"),
+        )
+        return rpc(
+            "session.control",
+            buildJsonObject {
+                put("session_id", sid)
+                put("action", action)
+                if (text != null || index != null) {
+                    put("args", buildJsonObject {
+                        if (text != null) put("text", text)
+                        if (index != null) put("index", index)
+                    })
+                }
+            },
+        ).map { result ->
+            GatewayEventMapper.parseSessionControlActionResult(result)?.also { parsed ->
+                _serverSessionControl.value = parsed.control
+            }
+        }
+    }
+
     suspend fun resolveUnknownAdmission(
         admissionId: String,
         generation: Int,
@@ -4764,6 +4843,11 @@ class GatewayChatClient(
             "btw.complete" -> GatewaySessionNoticeEvent.SideAgent(
                 GatewayEventMapper.parseSideAgentComplete(
                     GatewaySideAgentComplete.KIND_BTW, payload,
+                ) ?: return,
+            )
+            "session.control.update" -> GatewaySessionNoticeEvent.SessionControl(
+                GatewayEventMapper.parseSessionControlSnapshot(
+                    payload?.get("control") as? JsonObject,
                 ) ?: return,
             )
             else -> return
@@ -5781,6 +5865,9 @@ class GatewayChatClient(
         onNoticeShow = { notice -> dispatchIfCurrent(stillCurrent) { callbacks.onNoticeShow(notice) } },
         onNoticeClear = { key -> dispatchIfCurrent(stillCurrent) { callbacks.onNoticeClear(key) } },
         onTodoUpdated = { state -> dispatchIfCurrent(stillCurrent) { callbacks.onTodoUpdated(state) } },
+        onSessionControl = { control ->
+            dispatchIfCurrent(stillCurrent) { callbacks.onSessionControl(control) }
+        },
         onSessionUsage = { usage -> dispatchIfCurrent(stillCurrent) { callbacks.onSessionUsage(usage) } },
         onNotice = { message -> dispatchIfCurrent(stillCurrent) { callbacks.onNotice(message) } },
         onSideAgentComplete = { complete ->

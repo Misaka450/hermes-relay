@@ -134,6 +134,7 @@ class GatewayEventMapperTest {
         val notices = mutableListOf<GatewayAgentNotice>()
         val noticeClears = mutableListOf<String>()
         val todoStates = mutableListOf<GatewayTodoState>()
+        val sessionControls = mutableListOf<GatewaySessionControlSnapshot>()
         val sessionUsages = mutableListOf<UsageInfo?>()
         val noticeLines = mutableListOf<String>()
         val sideAgentCompletes = mutableListOf<GatewaySideAgentComplete>()
@@ -177,6 +178,7 @@ class GatewayEventMapperTest {
             onNoticeShow = { notices += it },
             onNoticeClear = { noticeClears += it },
             onTodoUpdated = { todoStates += it },
+            onSessionControl = { sessionControls += it },
             onSessionUsage = { sessionUsages += it },
             onNotice = { noticeLines += it },
             onSideAgentComplete = { sideAgentCompletes += it },
@@ -1631,5 +1633,55 @@ class GatewayEventMapperTest {
         assertNull(GatewayEventMapper.parseTodoState(null))
         assertNull(GatewayEventMapper.parseTodoState(obj("""{"todos":[],"revision":0}""")))
         assertNull(GatewayEventMapper.parseTodoState(obj("""{"revision":2}""")))
+    }
+
+    @Test
+    fun `session control update maps the full snapshot`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        mapper.onEvent(
+            "session.control.update",
+            obj(
+                """{"control":{"goal":{"title":"Ship it","status":"active","turns_used":3,"max_turns":10,""" +
+                    """"contract":{"outcome":"done"},"subgoals":["write tests","ship"],"wait_barrier":{"type":"until","until_at":1.5}},""" +
+                    """"loop":{"prompt":"check CI","status":"active","mode":"interval","interval_seconds":60.0,""" +
+                    """"current_delay":60.0,"times":-1,"until":"","max_ticks":0,"ticks_fired":2,"created_at":1.0,""" +
+                    """"last_fired_at":2.0,"next_due_at":3.0,"awaiting_response":false,"deferred_by_goal":true},""" +
+                    """"heartbeat":{"prompt":"ping","status":"paused","interval_seconds":30,"created_at":1.0,"last_fired_at":2.0,"fire_count":4},""" +
+                    """"revision":"abc123","updated_at":9.0}}""",
+            ),
+        )
+        val snapshot = r.sessionControls.single()
+        assertEquals("abc123", snapshot.revision)
+        val goal = snapshot.goal
+        assertEquals("Ship it", goal?.title)
+        assertEquals(listOf("write tests", "ship"), goal?.subgoals)
+        assertEquals("done", goal?.contractOutcome)
+        assertEquals("until", goal?.waitBarrierType)
+        assertEquals(true, snapshot.loop?.deferredByGoal)
+        assertEquals(2, snapshot.loop?.ticksFired)
+        assertEquals(4, snapshot.heartbeat?.fireCount)
+        assertEquals(9.0, snapshot.updatedAt, 0.0)
+        assertTrue(snapshot.hasAnyControl)
+    }
+
+    @Test
+    fun `session control parse tolerates empty and malformed shapes`() {
+        // Cleared state: revision "" with no sections — a real snapshot the
+        // VM collapses to null (mergeSessionControl), not a parse failure.
+        val cleared = GatewayEventMapper.parseSessionControlSnapshot(
+            obj("""{"goal":null,"loop":null,"heartbeat":null,"revision":"","updated_at":0.0}"""),
+        )
+        assertEquals("", cleared?.revision)
+        assertFalse(cleared!!.hasAnyControl)
+        // No recognizable keys at all: callers keep the previous state.
+        assertNull(GatewayEventMapper.parseSessionControlSnapshot(obj("""{"nope":1}""")))
+        assertNull(GatewayEventMapper.parseSessionControlSnapshot(null))
+        // A malformed goal section (no title) drops only that section.
+        val partial = GatewayEventMapper.parseSessionControlSnapshot(
+            obj("""{"goal":{"status":"active"},"heartbeat":{"prompt":"p","status":"active","interval_seconds":5,"created_at":0.0,"last_fired_at":0.0,"fire_count":1},"revision":"r1"}"""),
+        )
+        assertNull(partial?.goal)
+        assertEquals("p", partial?.heartbeat?.prompt)
     }
 }

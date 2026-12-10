@@ -507,6 +507,11 @@ class GatewayEventMapper(
 
             "todo.updated" -> parseTodoState(payload)?.let(callbacks.onTodoUpdated)
 
+            // Persisted goal/loop/heartbeat snapshot changed (any client).
+            "session.control.update" -> parseSessionControlSnapshot(
+                payload?.get("control") as? JsonObject,
+            )?.let(callbacks.onSessionControl)
+
             // Hermes 1.0 mid-turn usage tick: same `usage` object
             // `message.complete` carries, sent after every API call.
             "session.usage" -> callbacks.onSessionUsage(
@@ -962,6 +967,118 @@ class GatewayEventMapper(
             // queue_held is bool|null: absent/null = owner predates the hold.
             val queueHeld = (payload["queue_held"] as? JsonPrimitive)?.booleanOrNull
             return GatewayQueueSnapshot(pending = pending, queueHeld = queueHeld, seq = seq)
+        }
+
+        /**
+         * `SessionControlSnapshot` (contracts/config_free_tier_control.py):
+         * `goal`/`loop`/`heartbeat` sections plus a hash `revision` (`""` when
+         * empty). Tolerant throughout — a malformed section parses to null
+         * instead of failing the whole snapshot, and an object with no
+         * recognizable keys yields null so callers keep the previous state.
+         * `control` may arrive nested (event payload / action result) or as
+         * a session result's top-level `control` key.
+         */
+        fun parseSessionControlSnapshot(payload: JsonObject?): GatewaySessionControlSnapshot? {
+            if (payload == null) return null
+            val goal = (payload["goal"] as? JsonObject)?.let(::parseGoalSnapshot)
+            val loop = (payload["loop"] as? JsonObject)?.let(::parseLoopSnapshot)
+            val heartbeat = (payload["heartbeat"] as? JsonObject)?.let(::parseHeartbeatSnapshot)
+            val revision = payload.string("revision")?.trim().orEmpty()
+            if (goal == null && loop == null && heartbeat == null && !payload.containsKey("revision")) {
+                return null
+            }
+            return GatewaySessionControlSnapshot(
+                goal = goal,
+                loop = loop,
+                heartbeat = heartbeat,
+                revision = revision,
+                updatedAt = payload.double("updated_at") ?: 0.0,
+            )
+        }
+
+        /**
+         * `SessionControlResult` (`session.control` action reply): the exact
+         * resulting `control` snapshot plus the dispatch envelope text. Null
+         * without a parseable snapshot.
+         */
+        fun parseSessionControlActionResult(
+            payload: JsonObject?,
+        ): GatewaySessionControlActionResult? {
+            val control = parseSessionControlSnapshot(
+                payload?.get("control") as? JsonObject,
+            ) ?: return null
+            val dispatch = payload?.get("dispatch") as? JsonObject
+            return GatewaySessionControlActionResult(
+                control = control,
+                dispatchMessage = dispatch?.string("message")?.trim()?.takeIf(String::isNotEmpty),
+                dispatchOutput = dispatch?.string("output")?.trim()?.takeIf(String::isNotEmpty),
+                dispatchNotice = dispatch?.string("notice")?.trim()?.takeIf(String::isNotEmpty),
+                dispatchDisplay = dispatch?.string("display")?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+
+        private fun parseGoalSnapshot(payload: JsonObject): GatewayGoalSnapshot? {
+            val title = payload.string("title")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val status = payload.string("status")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val contract = payload["contract"] as? JsonObject
+            val subgoals = (payload["subgoals"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                .orEmpty()
+            val waitBarrier = payload["wait_barrier"] as? JsonObject
+            return GatewayGoalSnapshot(
+                title = title,
+                status = status,
+                turnsUsed = payload.int("turns_used") ?: 0,
+                maxTurns = payload.int("max_turns") ?: 0,
+                contractOutcome = contract.string("outcome").orEmpty(),
+                contractVerification = contract.string("verification").orEmpty(),
+                contractConstraints = contract.string("constraints").orEmpty(),
+                contractBoundaries = contract.string("boundaries").orEmpty(),
+                contractStopWhen = contract.string("stop_when").orEmpty(),
+                subgoals = subgoals,
+                createdAt = payload.double("created_at"),
+                updatedAt = payload.double("updated_at"),
+                pausedReason = payload.string("paused_reason")?.trim()?.takeIf(String::isNotEmpty),
+                lastVerdict = payload.string("last_verdict")?.trim()?.takeIf(String::isNotEmpty),
+                lastReason = payload.string("last_reason")?.trim()?.takeIf(String::isNotEmpty),
+                waitBarrierType = waitBarrier.string("type")?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+
+        private fun parseLoopSnapshot(payload: JsonObject): GatewayLoopSnapshot? {
+            val prompt = payload.string("prompt")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val status = payload.string("status")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return GatewayLoopSnapshot(
+                prompt = prompt,
+                status = status,
+                mode = payload.string("mode").orEmpty(),
+                intervalSeconds = payload.double("interval_seconds") ?: 0.0,
+                currentDelay = payload.double("current_delay") ?: 0.0,
+                times = payload.int("times") ?: 0,
+                until = payload.string("until").orEmpty(),
+                maxTicks = payload.int("max_ticks") ?: 0,
+                ticksFired = payload.int("ticks_fired") ?: 0,
+                createdAt = payload.double("created_at") ?: 0.0,
+                lastFiredAt = payload.double("last_fired_at") ?: 0.0,
+                nextDueAt = payload.double("next_due_at") ?: 0.0,
+                awaitingResponse = payload.boolean("awaiting_response") == true,
+                deferredByGoal = payload.boolean("deferred_by_goal") == true,
+                pausedReason = payload.string("paused_reason")?.trim()?.takeIf(String::isNotEmpty),
+                lastStopReason = payload.string("last_stop_reason")?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+
+        private fun parseHeartbeatSnapshot(payload: JsonObject): GatewayHeartbeatSnapshot? {
+            val prompt = payload.string("prompt")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val status = payload.string("status")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return GatewayHeartbeatSnapshot(
+                prompt = prompt,
+                status = status,
+                intervalSeconds = payload.int("interval_seconds") ?: 0,
+                createdAt = payload.double("created_at") ?: 0.0,
+                lastFiredAt = payload.double("last_fired_at") ?: 0.0,
+                fireCount = payload.int("fire_count") ?: 0,
+            )
         }
 
         private fun parseTodoItem(item: JsonObject): GatewayTodo? {

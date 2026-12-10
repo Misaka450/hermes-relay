@@ -275,6 +275,8 @@ data class GatewaySessionRecovery(
     val autoContinue: GatewayAutoContinue? = null,
     /** Authoritative todo snapshot attached to the resume payload, when present. */
     val todoState: GatewayTodoState? = null,
+    /** Session-control snapshot seeded from the resume payload (`control` key), when present. */
+    val sessionControl: GatewaySessionControlSnapshot? = null,
     /** Owner-published pending admissions (Hermes 1.0), when the snapshot carries them. */
     val pending: List<GatewayPendingAdmission> = emptyList(),
     /** Stop-held queue flag; null on owners predating the hold. */
@@ -341,7 +343,119 @@ sealed interface GatewaySessionNoticeEvent {
     data class Usage(val usageInfo: UsageInfo?) : GatewaySessionNoticeEvent
     data class Notice(val message: String) : GatewaySessionNoticeEvent
     data class SideAgent(val complete: GatewaySideAgentComplete) : GatewaySessionNoticeEvent
+    data class SessionControl(val control: GatewaySessionControlSnapshot) : GatewaySessionNoticeEvent
 }
+
+/**
+ * Persisted goal/loop/heartbeat state for one live session
+ * (`SessionControlSnapshot` in contracts/config_free_tier_control.py). All
+ * three sections are null (and [revision] is `""`) when the server has no
+ * control state — the UI treats that as "nothing to show". [revision] is a
+ * hash of the visible state, so equality means "same snapshot".
+ */
+data class GatewaySessionControlSnapshot(
+    val goal: GatewayGoalSnapshot? = null,
+    val loop: GatewayLoopSnapshot? = null,
+    val heartbeat: GatewayHeartbeatSnapshot? = null,
+    val revision: String = "",
+    val updatedAt: Double = 0.0,
+) {
+    /** True when any section is present — the only state worth rendering. */
+    val hasAnyControl: Boolean get() = goal != null || loop != null || heartbeat != null
+}
+
+/** `GoalSnapshot` — frontend-safe goal subset incl. contract, gates, subgoals. */
+data class GatewayGoalSnapshot(
+    val title: String,
+    val status: String,
+    val turnsUsed: Int,
+    val maxTurns: Int,
+    val contractOutcome: String = "",
+    val contractVerification: String = "",
+    val contractConstraints: String = "",
+    val contractBoundaries: String = "",
+    val contractStopWhen: String = "",
+    val subgoals: List<String> = emptyList(),
+    val createdAt: Double? = null,
+    val updatedAt: Double? = null,
+    val pausedReason: String? = null,
+    val lastVerdict: String? = null,
+    val lastReason: String? = null,
+    /** Non-null while the goal is waiting on a barrier (`wait_barrier` key). */
+    val waitBarrierType: String? = null,
+) {
+    /** True while the goal is actively pursuing its outcome. */
+    val isActive: Boolean get() = status == STATUS_ACTIVE
+    /** True while the goal is paused (manual stop or a gate failure). */
+    val isPaused: Boolean get() = status == STATUS_PAUSED
+
+    companion object {
+        const val STATUS_ACTIVE = "active"
+        const val STATUS_PAUSED = "paused"
+        const val STATUS_DONE = "done"
+        const val STATUS_CLEARED = "cleared"
+    }
+}
+
+/** `LoopSnapshot` — persisted recurring-prompt loop state (route never sent). */
+data class GatewayLoopSnapshot(
+    val prompt: String,
+    val status: String,
+    val mode: String,
+    val intervalSeconds: Double,
+    val currentDelay: Double,
+    val times: Int,
+    val until: String,
+    val maxTicks: Int,
+    val ticksFired: Int,
+    val createdAt: Double,
+    val lastFiredAt: Double,
+    val nextDueAt: Double,
+    val awaitingResponse: Boolean,
+    val deferredByGoal: Boolean,
+    val pausedReason: String? = null,
+    val lastStopReason: String? = null,
+) {
+    val isActive: Boolean get() = status == STATUS_ACTIVE
+    val isPaused: Boolean get() = status == STATUS_PAUSED
+
+    companion object {
+        const val STATUS_ACTIVE = "active"
+        const val STATUS_PAUSED = "paused"
+        const val STATUS_STOPPED = "stopped"
+    }
+}
+
+/** `HeartbeatSnapshot` — persisted periodic check-in state. */
+data class GatewayHeartbeatSnapshot(
+    val prompt: String,
+    val status: String,
+    val intervalSeconds: Int,
+    val createdAt: Double,
+    val lastFiredAt: Double,
+    val fireCount: Int,
+) {
+    val isActive: Boolean get() = status == STATUS_ACTIVE
+    val isPaused: Boolean get() = status == STATUS_PAUSED
+
+    companion object {
+        const val STATUS_ACTIVE = "active"
+        const val STATUS_PAUSED = "paused"
+    }
+}
+
+/**
+ * Result of one `session.control` action (`SessionControlResult`): the exact
+ * resulting snapshot plus the command's user-visible dispatch envelope
+ * (message/output/notice/display may all be absent strings).
+ */
+data class GatewaySessionControlActionResult(
+    val control: GatewaySessionControlSnapshot,
+    val dispatchMessage: String? = null,
+    val dispatchOutput: String? = null,
+    val dispatchNotice: String? = null,
+    val dispatchDisplay: String? = null,
+)
 
 /** A detached sibling turn reached its terminal event on the shared Gateway socket. */
 data class GatewayBackgroundTurnCompletion(
@@ -1060,6 +1174,13 @@ class GatewayTurnCallbacks(
      * client `dispatchOn` still wraps it onto the main thread.
      */
     val onTodoUpdated: (GatewayTodoState) -> Unit = { _ -> },
+    /**
+     * `session.control.update`: persisted goal/loop/heartbeat snapshot after
+     * a control action ran (from any client). [GatewaySessionControlSnapshot.revision]
+     * is a hash of the visible state — equal revisions repeat the same
+     * snapshot, so re-applying is idempotent. Default no-op.
+     */
+    val onSessionControl: (GatewaySessionControlSnapshot) -> Unit = { _ -> },
     /**
      * Mid-turn `session.usage` tick (contracts/events.py `SessionUsagePayload`):
      * the same `usage` object `message.complete` carries, sent after every API
