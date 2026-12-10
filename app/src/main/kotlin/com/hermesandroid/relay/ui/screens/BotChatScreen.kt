@@ -162,6 +162,7 @@ internal fun BotChatScreen(
     val pendingAsk by chatViewModel.pendingAsk.collectAsState()
     val turnStatus by handler.turnStatus.collectAsState()
     val queue by chatViewModel.queuedMessages.collectAsState()
+    val queueSteerStates by chatViewModel.queuedSteerStates.collectAsState()
     val queuePaused by chatViewModel.queuePaused.collectAsState()
     val correctionAvailable = canCorrectBusyMessage(
         steerable, attachments.isNotEmpty(), pendingAsk != null, turnStatus, composer,
@@ -291,6 +292,9 @@ internal fun BotChatScreen(
                         onResume = chatViewModel::resumeQueue,
                         onClear = chatViewModel::clearQueue,
                         onRemove = chatViewModel::removeQueuedAt,
+                        steerableIndices = queueSteerStates.mapIndexedNotNull { i, s -> if (s.canSteer) i else null }.toSet(),
+                        steeringIndices = queueSteerStates.mapIndexedNotNull { i, s -> if (s.steering) i else null }.toSet(),
+                        onSteer = chatViewModel::steerQueuedAt,
                         canEdit = composer.isBlank() && attachments.isEmpty(),
                         onEdit = { index ->
                             chatViewModel.takeQueuedForEdit(index)?.let {

@@ -1054,6 +1054,22 @@ class ChatViewModel : ViewModel() {
     private val _queuedMessages = MutableStateFlow<List<String>>(emptyList())
     val queuedMessages: StateFlow<List<String>> = _queuedMessages.asStateFlow()
 
+    /**
+     * Per-row steer availability for the queue panel, parallel to
+     * [queuedMessages]: `true` only while the owner advertises the `steer`
+     * control for that row AND a gateway turn is running to receive it.
+     * While `steering` is true the owner is transferring the row into the
+     * running turn — the UI shows a disabled "Steering…" state instead.
+     */
+    data class QueuedMessageSteerState(
+        val canSteer: Boolean,
+        val steering: Boolean,
+    )
+
+    private val _queuedSteerStates = MutableStateFlow<List<QueuedMessageSteerState>>(emptyList())
+    val queuedSteerStates: StateFlow<List<QueuedMessageSteerState>> = _queuedSteerStates.asStateFlow()
+
+
     // --- Recent prompts (mobile-friendly history recall — no physical up-arrow
     // on a soft keyboard, so the composer surfaces these as tappable chips) ---
     private val _recentPrompts = MutableStateFlow<List<String>>(emptyList())
@@ -9392,12 +9408,27 @@ class ChatViewModel : ViewModel() {
 
     private fun publishQueuedMessages() {
         val destination = currentQueueDestination()
-        _queuedMessages.value = if (destination == null) {
+        val visibleItems = if (destination == null) {
             emptyList()
         } else {
             queuedMessageItems.filter {
                 it.contextKey == destination.first && it.sessionId == destination.second
-            }.map(QueuedMessage::text)
+            }
+        }
+        _queuedMessages.value = visibleItems.map(QueuedMessage::text)
+        // Steer availability mirrors steerQueuedAt's own gate so the button
+        // never renders for a row the VM would refuse.
+        val turnRunning = activeStream != null && _steerableTurn.value
+        _queuedSteerStates.value = visibleItems.map { item ->
+            QueuedMessageSteerState(
+                canSteer = _serverQueueSupported.value &&
+                    gatewayClient != null &&
+                    item.controls?.contains("steer") == true &&
+                    item.admissionId != null &&
+                    turnRunning &&
+                    !item.steering,
+                steering = item.steering,
+            )
         }
         // Phase-B gate open: the owner's `queue_held` is the pause authority
         // (it survives our local paused set across restarts); the local set
@@ -9706,7 +9737,7 @@ class ChatViewModel : ViewModel() {
         val gateway = gatewayClient
         val canSteer = _serverQueueSupported.value && gateway != null &&
             item.controls?.contains("steer") == true &&
-            admissionId != null && activeStream != null
+            admissionId != null && _queuePaused.value == false && activeStream != null
         if (!canSteer) {
             _transientNotice.tryEmit("That message will run after the current turn finishes.")
             return

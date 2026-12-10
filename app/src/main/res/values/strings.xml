@@ -4665,6 +4665,8 @@
     <string name="chat_queue_paused">Queue paused</string>
     <string name="chat_queue_resume">Resume</string>
     <string name="chat_queue_remove">Remove queued message</string>
+    <string name="chat_queue_steer_now">Steer now</string>
+    <string name="chat_queue_steering">Steering…</string>
     <string name="chat_activity_receipt_subagents">Subagents</string>
     <string name="chat_activity_receipt_process">Background command</string>
     <string name="chat_activity_receipt_view_activity">View activity</string>

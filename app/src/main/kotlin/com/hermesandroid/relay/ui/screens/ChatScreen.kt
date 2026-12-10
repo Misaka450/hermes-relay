@@ -1229,6 +1229,7 @@ fun ChatScreen(
 
     val availableSkills by chatViewModel.availableSkills.collectAsState()
     val queuedMessages by chatViewModel.queuedMessages.collectAsState()
+    val queueSteerStates by chatViewModel.queuedSteerStates.collectAsState()
     val queuePaused by chatViewModel.queuePaused.collectAsState()
     val busyMessageAction by connectionViewModel.busyMessageAction.collectAsState()
     var busyActionOverride by remember(currentSessionId, busyMessageAction) {
@@ -4312,6 +4313,9 @@ fun ChatScreen(
                 onResume = chatViewModel::resumeQueue,
                 onClear = chatViewModel::clearQueue,
                 onRemove = chatViewModel::removeQueuedAt,
+                steerableIndices = queueSteerStates.mapIndexedNotNull { i, s -> if (s.canSteer) i else null }.toSet(),
+                steeringIndices = queueSteerStates.mapIndexedNotNull { i, s -> if (s.steering) i else null }.toSet(),
+                onSteer = chatViewModel::steerQueuedAt,
                 canEdit = inputText.isBlank() && pendingAttachments.isEmpty(),
                 onEdit = { index ->
                     chatViewModel.takeQueuedForEdit(index)?.let {

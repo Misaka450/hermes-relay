@@ -177,6 +177,13 @@ fun ChatMessageQueue(
     onRemove: (Int) -> Unit,
     canEdit: Boolean,
     modifier: Modifier = Modifier,
+    // Phase-B steer: indices parallel to `messages` whose rows the owner
+    // advertises as steerable while a turn is running. Empty by default so
+    // legacy call sites compile unchanged; `steeringIndices` rows are
+    // mid-transfer into the running turn (button disabled, "Steering…").
+    steerableIndices: Set<Int> = emptySet(),
+    steeringIndices: Set<Int> = emptySet(),
+    onSteer: (Int) -> Unit = { },
 ) {
     if (messages.isEmpty()) return
     Column(modifier) {
@@ -205,6 +212,15 @@ fun ChatMessageQueue(
                             .clickable(enabled = canEdit, role = Role.Button) { onEdit(index) }
                             .padding(vertical = 12.dp),
                     )
+                    if (index in steeringIndices) {
+                        TextButton(onClick = { }, enabled = false) {
+                            Text(stringResource(R.string.chat_queue_steering))
+                        }
+                    } else if (index in steerableIndices) {
+                        TextButton(onClick = { onSteer(index) }) {
+                            Text(stringResource(R.string.chat_queue_steer_now))
+                        }
+                    }
                     IconButton(onClick = { onRemove(index) }) {
                         Icon(Icons.Default.Close, stringResource(R.string.chat_queue_remove))
                     }

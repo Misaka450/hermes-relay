@@ -4535,6 +4535,8 @@
     <string name="chat_queue_paused">队列已暂停</string>
     <string name="chat_queue_resume">继续</string>
     <string name="chat_queue_remove">移除队列消息</string>
+    <string name="chat_queue_steer_now">立即转向</string>
+    <string name="chat_queue_steering">正在转向…</string>
     <string name="chat_activity_receipt_subagents">子代理</string>
     <string name="chat_activity_receipt_process">后台命令</string>
     <string name="chat_activity_receipt_view_activity">查看活动</string>
