@@ -228,6 +228,7 @@ import com.hermesandroid.relay.ui.components.OptionPickerSheet
 import com.hermesandroid.relay.ui.components.ConnectionStatusBadge
 import com.hermesandroid.relay.ui.components.CommandRow
 import com.hermesandroid.relay.ui.components.ContextMeterBar
+import com.hermesandroid.relay.ui.components.PlanGaugeBar
 import com.hermesandroid.relay.ui.components.CHAT_PET_WALK_REGION
 import com.hermesandroid.relay.ui.components.CHAT_PET_ASSISTANT_MESSAGE_PERCH_PREFIX
 import com.hermesandroid.relay.ui.components.CHAT_PET_STEP_MESSAGE_MARKER
@@ -1251,6 +1252,7 @@ fun ChatScreen(
     val serverCommands by chatViewModel.serverCommands.collectAsState()
     val contextUsage by chatViewModel.contextUsage.collectAsState()
     val contextWindow by chatViewModel.contextWindow.collectAsState()
+    val planGauge by chatViewModel.planGauge.collectAsState()
     // Injected-context audit sheet (opened by tapping the context meter).
     var showContextSheet by remember { mutableStateOf(false) }
     LaunchedEffect(supervised) {
@@ -3373,6 +3375,17 @@ fun ChatScreen(
                     maxTokens = contextWindow?.maxTokens,
                     onClick = if (supervised) null else ({ showContextSheet = true }),
                 )
+                // Hermes 1.0 plan allowance gauge (session.usage plan_gauge):
+                // composes to nothing until the server reports a gauge for
+                // this session; reset per session by the ViewModel.
+                val gauge = planGauge
+                if (gauge != null) {
+                    PlanGaugeBar(
+                        label = gauge.label,
+                        usedBp = gauge.usedBp,
+                        resetsAtMs = gauge.resetsAtMs,
+                    )
+                }
             }
             if (
                 shouldShowRetainedHistoryDashboardSignIn(

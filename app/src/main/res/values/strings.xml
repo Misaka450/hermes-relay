@@ -3463,7 +3463,6 @@
     <string name="chat_slash_resume">Resume a previous session</string>
     <string name="chat_slash_background">Run a prompt in the background</string>
     <string name="chat_slash_btw">Side question using session context</string>
-    <string name="gateway_cron_changed_hint">Cron jobs changed on the server — reopen Manage to refresh</string>
     <string name="chat_slash_queue_label">Queue a prompt for the next turn</string>
     <string name="chat_slash_approve">Approve a pending command</string>
     <string name="chat_slash_deny">Deny a pending command</string>
@@ -3633,6 +3632,9 @@
     <string name="cd_close_viewer">Close viewer</string>
     <string name="cd_collapse">Collapse</string>
     <string name="cd_context_used">Context %d%% used</string>
+    <string name="cd_plan_gauge_used">%1$s allowance %2$d%% used</string>
+    <string name="plan_gauge_default_label">Plan</string>
+    <string name="plan_gauge_resets">resets %1$s</string>
     <string name="cd_new_terminal_tab">New terminal tab</string>
     <string name="cd_save">Save</string>
     <string name="cd_selected">Selected</string>

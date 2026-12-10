@@ -153,6 +153,7 @@ import com.hermesandroid.relay.notifications.InteractionRequestNotifier
 import com.hermesandroid.relay.reliability.ReliabilityCenter
 import com.hermesandroid.relay.reliability.SessionResetEvidence
 import com.hermesandroid.relay.ui.components.ServerImageResult
+import com.hermesandroid.relay.ui.DashboardRefreshBus
 import com.hermesandroid.relay.ui.UiMessageBus
 import com.hermesandroid.relay.ui.UiMessageSeverity
 import com.hermesandroid.relay.data.isImageGenerationToolName
@@ -2983,15 +2984,22 @@ class ChatViewModel : ViewModel() {
         }
         // Hermes 1.0 idle-session events (exact live session, between turns):
         // mid-turn usage ticks, unkeyed one-line notices, and /background +
-        // /btw side-agent completions. Same ownership guards as subagents.
+        // /btw side-agent completions. Usage/Notice are live-session only
+        // (same ownership guards as subagents); a side-agent completion for
+        // a non-current session falls through to the unread-notification
+        // path instead of being dropped.
         client?.setSessionNoticeListener { sessionId, profile, event ->
             if (gatewayClient !== client || streamingEndpoint != "gateway" ||
-                chatHandler?.currentSessionId?.value != sessionId ||
                 currentSessionProfileName() != profile
             ) return@setSessionNoticeListener
+            val isCurrent = chatHandler?.currentSessionId?.value == sessionId
             when (event) {
-                is GatewaySessionNoticeEvent.Usage -> applySessionUsageTick(event.usageInfo)
-                is GatewaySessionNoticeEvent.Notice -> showGatewayNoticeLine(event.message)
+                is GatewaySessionNoticeEvent.Usage -> {
+                    if (isCurrent) applySessionUsageTick(event.usageInfo)
+                }
+                is GatewaySessionNoticeEvent.Notice -> {
+                    if (isCurrent) showGatewayNoticeLine(event.message)
+                }
                 is GatewaySessionNoticeEvent.SideAgent ->
                     showSideAgentComplete(event.complete, sessionId)
             }
@@ -4031,12 +4039,44 @@ class ChatViewModel : ViewModel() {
         )
     }
 
-    /** Hermes 1.0 `/background` + `/btw` completion on the current session. */
+    /**
+     * Hermes 1.0 `/background` + `/btw` completion. Current session: a
+     * system-notice bubble. Non-current session: the same unread +
+     * background-notification path a normal turn completion takes
+     * ([recordUnreadCompletion] + [postCompletedConversation]) — the idle
+     * listener only reaches here for the profile's own live session, so the
+     * completion is genuinely that conversation's.
+     */
     private fun showSideAgentComplete(complete: GatewaySideAgentComplete, sessionId: String) {
-        if (chatHandler?.currentSessionId?.value != sessionId) return
         val text = complete.text.trim()
-        if (text.isEmpty()) return
-        chatHandler?.addSystemNotice(text)
+        val handler = chatHandler
+        if (handler?.currentSessionId?.value == sessionId) {
+            if (text.isNotEmpty()) handler.addSystemNotice(text)
+            return
+        }
+        notifySideAgentComplete(complete, sessionId, text)
+    }
+
+    private fun notifySideAgentComplete(
+        complete: GatewaySideAgentComplete,
+        sessionId: String,
+        text: String,
+    ) {
+        val target = ChatNotificationTarget.from(activeProfileContextKey, sessionId) ?: return
+        val turnId = "side:${complete.kind}:${complete.taskId}"
+        val receipt = recordUnreadCompletion(target, turnId)
+        if (!notifyOnTurnComplete || AppForegroundTracker.isForeground.value) return
+        val body = text.ifBlank { "Hermes finished a side task." }
+        val handler = chatHandler
+        val identity = handler?.let { snapshotReplyIdentity(it, sessionId) }
+        postCompletedConversation(
+            target = target,
+            turnId = turnId,
+            agentName = handler?.activeAgentName,
+            text = body,
+            identity = identity,
+            receipt = receipt,
+        )
     }
 
     /** Turn-path wrapper: the owning session is the callback's handler scope. */
@@ -4067,18 +4107,27 @@ class ChatViewModel : ViewModel() {
     }
 
     private fun refreshCronCatalog() {
-        // The cron catalog lives in DashboardManagementScreen state; the
-        // connection-scoped signal only tells us it went stale. Surface a
-        // transient hint instead of forcing a screen rebuild.
-        UiMessageBus.post(
-            text = appContext?.getString(R.string.gateway_cron_changed_hint)
-                ?: "Cron jobs changed on the server",
-        )
+        // The cron catalog lives in DashboardManagementScreen's cached
+        // payloads; the connection-scoped signal only tells us it went
+        // stale. Invalidate through the refresh bus — the screen drops the
+        // cached cron payload and reloads while composed; a signal while
+        // chat is in front is a no-op (next Manage visit loads fresh).
+        DashboardRefreshBus.invalidateCron()
     }
 
-    private fun scheduleProjectsRefresh() = Unit
+    private fun scheduleProjectsRefresh() {
+        // No projects catalog owner exists client-side (the drawer derives
+        // project grouping from the session list), so the honest refresh is
+        // a session-list reload — the payload's profiles/profile_seqs were
+        // already parsed by the mapper for when a real owner appears.
+        if (!_sessionListUnavailable.value) refreshSessions()
+    }
 
-    private fun schedulePlatformsRefresh() = Unit
+    private fun schedulePlatformsRefresh() {
+        // Messaging-platform status lives in the Manage Channels section;
+        // same bus path as cron.
+        DashboardRefreshBus.invalidatePlatforms()
+    }
 
     private fun refreshPairedDevices() {
         if (_sessionListUnavailable.value) Unit else refreshSessions()
@@ -5689,6 +5738,7 @@ class ChatViewModel : ViewModel() {
         _pendingAsk.value = null
         _contextUsage.value = null
         _contextWindow.value = null
+        _planGauge.value = null
         _todoState.value = null
         _yoloEnabled.value = null
         _fastEnabled.value = null
@@ -6383,6 +6433,7 @@ class ChatViewModel : ViewModel() {
             handler.clearMessages()
             _contextUsage.value = null
             _contextWindow.value = null
+            _planGauge.value = null
             _todoState.value = null
             dismissPendingAskNotification()
             _pendingAsk.value = null
@@ -6479,6 +6530,7 @@ class ChatViewModel : ViewModel() {
         handler.clearMessages()
         _contextUsage.value = null
         _contextWindow.value = null
+        _planGauge.value = null
         _todoState.value = null
         dismissPendingAskNotification()
         _pendingAsk.value = null
@@ -6521,6 +6573,7 @@ class ChatViewModel : ViewModel() {
         }
         _contextUsage.value = null
         _contextWindow.value = null
+        _planGauge.value = null
         _todoState.value = null
         dismissPendingAskNotification()
         _pendingAsk.value = null
@@ -6641,6 +6694,7 @@ class ChatViewModel : ViewModel() {
         handler.clearMessages()
         _contextUsage.value = null
         _contextWindow.value = null
+        _planGauge.value = null
         _todoState.value = null
         dismissPendingAskNotification()
         _pendingAsk.value = null

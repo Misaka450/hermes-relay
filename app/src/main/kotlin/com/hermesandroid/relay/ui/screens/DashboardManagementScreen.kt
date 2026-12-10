@@ -91,6 +91,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.Alignment
@@ -108,6 +109,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hermesandroid.relay.R
+import com.hermesandroid.relay.ui.DashboardRefreshBus
 import com.hermesandroid.relay.ui.theme.appearanceRoundedCornerShape
 import com.hermesandroid.relay.data.GatewayProfileAuthChoice
 import com.hermesandroid.relay.data.GatewayProfileCreateRequest
@@ -1077,6 +1079,28 @@ fun DashboardManagementScreen(
         )
         if (forceCurrent && forceReloadKey == payloadKey) {
             forceReloadKey = null
+        }
+    }
+
+    // Hermes 1.0 `*.changed` watcher signals (cron/platforms): drop the
+    // matching cached payloads and force-reload the visible section when
+    // it is the invalidated one. Non-visible sections simply lose their
+    // cache entry and reload fresh on next visit.
+    val currentSection by rememberUpdatedState(section)
+    val currentPayloadKey by rememberUpdatedState(payloadKey)
+    LaunchedEffect(Unit) {
+        DashboardRefreshBus.invalidations.collect { invalidatedPath ->
+            val prefix = dashboardSectionRequestPath(invalidatedPath, effectiveProfileName)
+            val removed = payloadStates.keys.filter { it.endsWith("|$prefix") }
+            if (removed.isEmpty()) return@collect
+            removed.forEach { key ->
+                payloadStates.remove(key)
+                refreshingPayloads.remove(key)
+            }
+            if (dashboardSectionRequestPath(currentSection.path, effectiveProfileName) == prefix) {
+                forceReloadKey = currentPayloadKey
+                reloadNonce += 1
+            }
         }
     }
 

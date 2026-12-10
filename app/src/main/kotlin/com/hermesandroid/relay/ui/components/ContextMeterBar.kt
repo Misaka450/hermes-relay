@@ -94,6 +94,121 @@ fun ContextMeterBar(
     }
 }
 
+/**
+ * Hermes 1.0 plan-gauge (allowance) bar — same visual grammar as the context
+ * meter, fed by `session.usage`'s plan gauge: a slim filled bar plus a
+ * `label NN%` readout (the label comes from the server, e.g. "Nous
+ * allowance"), plus a localized reset date when the server reports one.
+ * Colour uses the same fullness ladder as the context meter.
+ *
+ * Renders only when [usedBp] is non-null — i.e. the gateway reported a plan
+ * gauge for this session. The ViewModel resets the gauge per session, so a
+ * stale allowance never leaks across conversations.
+ */
+@Composable
+fun PlanGaugeBar(
+    label: String,
+    usedBp: Int?,
+    resetsAtMs: Long? = null,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+) {
+    var lastBp by remember { mutableStateOf<Int?>(null) }
+    var lastLabel by remember { mutableStateOf("") }
+    var lastReset by remember { mutableStateOf<Long?>(null) }
+    if (usedBp != null) {
+        lastBp = usedBp
+        lastLabel = label
+        lastReset = resetsAtMs
+    }
+
+    AnimatedVisibility(
+        visible = usedBp != null,
+        enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+        exit = fadeOut(tween(160)) + shrinkVertically(tween(160)),
+    ) {
+        lastBp?.let { bp ->
+            PlanGaugeBarContent(
+                label = lastLabel,
+                usedBp = bp,
+                resetsAtMs = lastReset,
+                modifier = modifier,
+                onClick = onClick,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlanGaugeBarContent(
+    label: String,
+    usedBp: Int,
+    resetsAtMs: Long?,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+) {
+    val target = (usedBp / 10000f).coerceIn(0f, 1f)
+    val fill by animateFloatAsState(
+        targetValue = target,
+        animationSpec = tween(600),
+        label = "planFill",
+    )
+    val color = when {
+        fill >= 0.95f -> RelayRefresh.Danger
+        fill >= 0.80f -> lerp(RelayRefresh.Amber, RelayRefresh.Danger, 0.5f) // orange
+        fill >= 0.50f -> RelayRefresh.Amber
+        else -> RelayRefresh.Green
+    }
+    val percent = (usedBp / 100.0).roundToInt()
+    // usedBp is basis points; 3750 -> 38% after rounding.
+    val displayLabel = label.ifBlank { stringResource(R.string.plan_gauge_default_label) }
+    val resetDate = resetsAtMs?.let { ms ->
+        remember(ms) {
+            java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM)
+                .format(java.util.Date(ms))
+        }
+    }
+    val resetSuffix = if (resetDate != null) {
+        " · " + stringResource(R.string.plan_gauge_resets, resetDate)
+    } else {
+        ""
+    }
+    val readout = "$displayLabel $percent%"
+    val description = stringResource(R.string.cd_plan_gauge_used, displayLabel, percent) + resetSuffix
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
+            .padding(horizontal = 12.dp, vertical = 3.dp)
+            .semantics { contentDescription = description },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fill)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(color),
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = readout + resetSuffix,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (fill >= 0.50f) color else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @Composable
 private fun ContextMeterBarContent(
     usedFraction: Float,
