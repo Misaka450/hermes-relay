@@ -362,7 +362,14 @@ fun AboutScreen(
                                     UpdateCheckResult.Checking -> stringResource(R.string.about_updates_checking)
                                     UpdateCheckResult.UpToDate -> stringResource(R.string.about_updates_latest)
                                     is UpdateCheckResult.Available -> stringResource(R.string.about_updates_available, s.update.latestVersion)
-                                    is UpdateCheckResult.Error -> stringResource(R.string.about_updates_failed, s.message)
+                                    is UpdateCheckResult.Error -> stringResource(
+                                        R.string.about_updates_failed,
+                                        if (s.message == "timeout") {
+                                            stringResource(R.string.about_updates_timeout)
+                                        } else {
+                                            s.message
+                                        },
+                                    )
                                 }
                                 Text(
                                     text = subtitle,

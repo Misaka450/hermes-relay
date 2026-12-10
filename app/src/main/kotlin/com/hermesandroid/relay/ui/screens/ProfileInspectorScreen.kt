@@ -1970,7 +1970,14 @@ private fun <T> PaneShell(
                     tint = MaterialTheme.colorScheme.error,
                 )
                 Text(
-                    text = state.message,
+                    text = when {
+                        "Relay URL not configured" in state.message ->
+                            stringResource(R.string.error_classify_relay_not_configured) + " — " +
+                                stringResource(R.string.error_classify_relay_not_configured_body)
+                        state.message == "No profile name supplied" ->
+                            stringResource(R.string.profile_inspector_no_profile_name)
+                        else -> state.message
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                 )

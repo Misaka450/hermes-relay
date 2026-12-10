@@ -383,7 +383,7 @@ internal fun resolveFooterRouteLabel(
         else -> if (
             route.dashboard?.url?.startsWith("https://", ignoreCase = true) == true
         ) {
-            "HTTP"
+            "HTTPS"
         } else {
             route.displayLabel()
         }

@@ -1202,6 +1202,11 @@ fun ConversationVoiceDock(
                     color = MaterialTheme.colorScheme.tertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    // Never let the label be squeezed between the waveform
+                    // and the mic button: a compressed measure on narrow
+                    // screens/font-scale rendered only the tail glyph of
+                    // "就绪" (isolated "绪", test report 2026-12-10).
+                    modifier = Modifier.weight(1f, fill = false).widthIn(min = 36.dp),
                 )
             }
 

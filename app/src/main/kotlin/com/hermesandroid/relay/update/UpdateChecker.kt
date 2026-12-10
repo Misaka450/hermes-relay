@@ -22,14 +22,19 @@ import java.util.concurrent.TimeUnit
  *
  * Why a bespoke OkHttpClient instead of the relay/API shared ones:
  * - No bearer, no cert-pin — this is plain HTTPS to api.github.com.
- * - Short timeouts (5s/5s/5s) — GitHub's releases endpoint is fast; we
- *   don't want to sit on app startup waiting for a flaky connection.
+ * - Modest timeouts (10s/15s/20s). The earlier 5s/5s/8s budget was too
+ *   tight for the releases payload on slow mobile networks and surfaced
+ *   as a bare "timeout" failure (test report 2026-12-10); 20s still
+ *   bounds the background auto-check at startup.
  */
 object UpdateChecker {
     private const val REPO_OWNER = "Codename-11"
     private const val REPO_NAME  = "hermes-relay"
+    // per_page=30: enough to find the newest stable android-v* release
+    // across the interleaved CLI/plugin tags, without downloading the
+    // multi-MB 100-release payload on weak links.
     private const val RELEASES_URL =
-        "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=100"
+        "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases?per_page=30"
 
     private const val USER_AGENT = "hermes-relay-android"
 
@@ -40,9 +45,9 @@ object UpdateChecker {
 
     private val http: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
             .build()
     }
 
@@ -103,8 +108,22 @@ object UpdateChecker {
                 )
             }
         } catch (t: Throwable) {
+            // OkHttp timeouts surface as a bare "timeout" message; that is
+            // useless in the UI. Map it to a stable token the About screen
+            // localizes ("Check failed: timeout" -> "Check failed: Network
+            // timed out"). The token is language-neutral; the raw exception
+            // is lost here only by design — no diagnostics call exists in
+            // this layer and the banner is also shown by the manual check.
+            val raw = t.message ?: t.javaClass.simpleName
             return@withContext UpdateCheckResult.Error(
-                t.message ?: t.javaClass.simpleName
+                if (raw.contains("timeout", ignoreCase = true) ||
+                    t is java.net.SocketTimeoutException ||
+                    t is java.io.InterruptedIOException
+                ) {
+                    "timeout"
+                } else {
+                    raw
+                }
             )
         }
     }

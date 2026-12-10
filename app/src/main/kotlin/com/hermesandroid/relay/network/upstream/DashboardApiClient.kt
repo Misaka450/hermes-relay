@@ -18,6 +18,8 @@ import com.hermesandroid.relay.auth.SecureStoreCache
 import com.hermesandroid.relay.auth.SessionTokenStore
 import com.hermesandroid.relay.auth.buildRawTokenStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
@@ -32,10 +34,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
@@ -55,6 +59,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import okio.BufferedSink
@@ -381,6 +387,31 @@ class DashboardApiClient(
     private val sessionPrScanWasTerminal = mutableMapOf<String, Boolean>()
     private val sessionPullRequests = mutableMapOf<String, SessionPullRequest>()
     private var sessionPrScanSupported: Boolean? = null
+
+    /**
+     * Hermes 1.0 fences every session write behind a mutation identity minted
+     * from a fresh snapshot: `request_id` + `expected_revision` (+ `expected_generation`
+     * when the row exists). An unfenced write is refused (409
+     * `client_upgrade_required` / `mutation_identity_required`), which is what
+     * silently broke pin/archive/delete/rename after the 1.0 upgrade. Mirrors the
+     * official web client's `createSessionMutationClient`:
+     *  - the identity is minted once per (profile, session, operation, payload) key;
+     *  - an ambiguous failure (timeout / lost reply) KEEPS the identity so a retry
+     *    replays the same request and the server can return the retained receipt
+     *    instead of applying a second, divergent write;
+     *  - a definitive rejection (revision_conflict, not_found, …) drops it, so only
+     *    a later explicit user action reads a new precondition;
+     *  - a success retires every retained identity for that session (their
+     *    precondition revision is superseded by the acknowledged write).
+     */
+    private val sessionMutationMutex = Mutex()
+    private val pendingSessionMutations = ConcurrentHashMap<String, SessionMutationIdentity>()
+
+    private data class SessionMutationIdentity(
+        val requestId: String,
+        val expectedRevision: Long,
+        val expectedGeneration: Long?,
+    )
 
     /**
      * Resolve a request URL without ever throwing. okhttp's
@@ -1385,16 +1416,103 @@ class DashboardApiClient(
     }
 
     /**
+     * Read the fenced-mutation precondition for [sessionId] from
+     * `GET /api/sessions/{id}/mutation-snapshot` (Hermes 1.0). The snapshot is
+     * the ONLY legitimate source of `expected_revision`/`expected_generation` —
+     * guessing them from a list payload would 409 `revision_conflict` under any
+     * concurrent writer. Throws when the row is absent or the counters are not
+     * safe non-negative integers: a write must never proceed on a guess (the
+     * caller's retry re-reads the snapshot and surfaces the failure instead).
+     */
+    private suspend fun sessionMutationIdentity(
+        key: String,
+        sessionId: String,
+        profile: String?,
+    ): Result<SessionMutationIdentity> {
+        pendingSessionMutations[key]?.let { return Result.success(it) }
+        val snapshot = getJsonObject(
+            "/api/sessions/${pathSegment(sessionId)}/mutation-snapshot${profileQuery(profile)}",
+        ).getOrElse { return Result.failure(it) }
+        val exists = (snapshot["exists"] as? JsonPrimitive)?.booleanOrNull
+        val revision = (snapshot["runtime_revision"] as? JsonPrimitive)?.longOrNull
+        val generation = (snapshot["runtime_generation"] as? JsonPrimitive)?.longOrNull
+        if (exists != true || revision == null || revision < 0 || generation == null || generation < 0) {
+            return Result.failure(
+                IOException("Session mutation snapshot unavailable; refresh before trying again"),
+            )
+        }
+        val minted = SessionMutationIdentity(
+            requestId = UUID.randomUUID().toString(),
+            expectedRevision = revision,
+            expectedGeneration = generation,
+        )
+        val existing = pendingSessionMutations.putIfAbsent(key, minted)
+        return Result.success(existing ?: minted)
+    }
+
+    /**
+     * Run a fenced session write [send] under the identity for [key], applying
+     * the retention rules documented on [pendingSessionMutations]. [ownerKey]
+     * identifies the session scope whose sibling identities a success retires.
+     */
+    private suspend fun <T> mutateSessionFenced(
+        key: String,
+        ownerKey: String,
+        mint: suspend () -> Result<SessionMutationIdentity>,
+        send: suspend (SessionMutationIdentity) -> Result<T>,
+    ): Result<T> {
+        val identity = mint().getOrElse { return Result.failure(it) }
+        val result = send(identity)
+        val error = result.exceptionOrNull()
+        if (error == null) {
+            for (pendingKey in pendingSessionMutations.keys) {
+                if (pendingKey == key || sessionMutationOwnerOf(pendingKey) == ownerKey) {
+                    pendingSessionMutations.remove(pendingKey)
+                }
+            }
+            return result
+        }
+        if (isDefinitiveSessionMutationRejection(error)) {
+            pendingSessionMutations.remove(key)
+        }
+        return result
+    }
+
+    private fun sessionMutationOwnerOf(key: String): String? =
+        key.substringBeforeLast(' ')
+
+    /**
      * Delete a session scoped to its owning profile via the dashboard
-     * `DELETE /api/sessions/{id}?profile=`. The write twin of [listSessions]:
+     * `DELETE /api/sessions/{id}`. The write twin of [listSessions]:
      * a non-default profile's sessions live in that profile's own `state.db`, so
      * deleting through the api_server (one shared DB, no profile) leaves the row
      * intact and the next profile-scoped list resurrects it. [profile] null/blank
      * → the launch profile's DB (param omitted). Mirrors [deleteCronJob]'s
-     * profile-scoped delete plumbing.
+     * profile-scoped delete plumbing. Hermes 1.0 requires the fenced-mutation
+     * identity as query params (`request_id`, `expected_revision`,
+     * `expected_generation`) — see [sessionMutationIdentity].
      */
-    suspend fun deleteSession(sessionId: String, profile: String? = null): Result<JsonObject> =
-        deleteJsonObject("/api/sessions/${pathSegment(sessionId)}${profileQuery(profile)}")
+    suspend fun deleteSession(sessionId: String, profile: String? = null): Result<JsonObject> {
+        val scope = profile?.trim().orEmpty()
+        val ownerKey = "$scope ${pathSegment(sessionId)}"
+        val key = "$ownerKey DELETE"
+        return sessionMutationMutex.withLock {
+            mutateSessionFenced(
+                key = key,
+                ownerKey = ownerKey,
+                mint = { sessionMutationIdentity(key, sessionId, profile) },
+                send = { identity ->
+                    val params = buildList {
+                        if (scope.isNotBlank()) add("profile=${pathSegment(scope)}")
+                        add("request_id=${identity.requestId}")
+                        add("expected_revision=${identity.expectedRevision}")
+                        identity.expectedGeneration?.let { add("expected_generation=$it") }
+                    }.joinToString("&")
+                    deleteJsonObject("/api/sessions/${pathSegment(sessionId)}?$params")
+                },
+            )
+        }
+    }
 
     /**
      * Export one session as server-owned JSON metadata + messages. This is the
@@ -1415,13 +1533,7 @@ class DashboardApiClient(
      * rides along for builds that scoped by query.
      */
     suspend fun renameSession(sessionId: String, title: String, profile: String? = null): Result<JsonObject> =
-        patchJsonObject(
-            "/api/sessions/${pathSegment(sessionId)}${profileQuery(profile)}",
-            buildJsonObject {
-                put("title", title)
-                profile?.trim()?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-            },
-        )
+        patchSessionSidebar(sessionId, profile) { put("title", title) }
 
     /**
      * Soft-archive or restore a session via the same dashboard
@@ -1436,13 +1548,7 @@ class DashboardApiClient(
         archived: Boolean,
         profile: String? = null,
     ): Result<JsonObject> =
-        patchJsonObject(
-            "/api/sessions/${pathSegment(sessionId)}${profileQuery(profile)}",
-            buildJsonObject {
-                put("archived", archived)
-                profile?.trim()?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-            },
-        )
+        patchSessionSidebar(sessionId, profile) { put("archived", archived) }
 
     /** Persist the upstream keep flag that backs official-client session pins. */
     suspend fun setSessionPinned(
@@ -1450,13 +1556,45 @@ class DashboardApiClient(
         pinned: Boolean,
         profile: String? = null,
     ): Result<JsonObject> =
-        patchJsonObject(
-            "/api/sessions/${pathSegment(sessionId)}${profileQuery(profile)}",
-            buildJsonObject {
-                put("pinned", pinned)
-                profile?.trim()?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-            },
-        )
+        patchSessionSidebar(sessionId, profile) { put("pinned", pinned) }
+
+    /**
+     * Fenced `PATCH /api/sessions/{id}` sidebar write (title / pinned /
+     * archived / hidden / unread share one authoritative revision upstream).
+     * The identity fields ride in the JSON body (`SessionRename`); `profile`
+     * stays in both body and query for older builds that scoped by query.
+     * [fields] is the frozen payload — its rendering is the retention key, so
+     * a retry of the same intent reuses the same identity.
+     */
+    private suspend fun patchSessionSidebar(
+        sessionId: String,
+        profile: String?,
+        fields: JsonObjectBuilder.() -> Unit,
+    ): Result<JsonObject> {
+        val scope = profile?.trim().orEmpty()
+        val payload = buildJsonObject(fields)
+        val ownerKey = "$scope ${pathSegment(sessionId)}"
+        val key = "$ownerKey PATCH $payload"
+        return sessionMutationMutex.withLock {
+            mutateSessionFenced(
+                key = key,
+                ownerKey = ownerKey,
+                mint = { sessionMutationIdentity(key, sessionId, profile) },
+                send = { identity ->
+                    patchJsonObject(
+                        "/api/sessions/${pathSegment(sessionId)}${profileQuery(profile)}",
+                        buildJsonObject {
+                            for ((name, value) in payload) put(name, value)
+                            put("request_id", identity.requestId)
+                            put("expected_revision", identity.expectedRevision)
+                            identity.expectedGeneration?.let { put("expected_generation", it) }
+                            if (scope.isNotBlank()) put("profile", scope)
+                        },
+                    )
+                },
+            )
+        }
+    }
 
     /**
      * Dry-run a server-backed bulk session cleanup via the dashboard
@@ -2561,6 +2699,34 @@ internal class DashboardHttpException(
     val statusCode: Int,
     message: String,
 ) : IOException(message)
+
+/**
+ * True when Hermes 1.0 definitively rejected a fenced session write (nothing
+ * was written): the retained mutation identity must be dropped so a later user
+ * action re-reads a fresh precondition. Any other failure (timeout, lost
+ * reply, 5xx) is ambiguous — the write may have committed — so the identity
+ * stays and a retry replays the same `request_id`. Mirrors upstream's
+ * `isDefinitiveSessionMutationRejection`.
+ */
+internal fun isDefinitiveSessionMutationRejection(error: Throwable): Boolean {
+    var current: Throwable? = error
+    val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+    while (current != null && seen.add(current)) {
+        val message = current.message.orEmpty()
+        if (DEFINITIVE_SESSION_MUTATION_REJECTIONS.any { message.contains(it, ignoreCase = true) }) {
+            return true
+        }
+        current = current.cause
+    }
+    return false
+}
+
+private val DEFINITIVE_SESSION_MUTATION_REJECTIONS = listOf(
+    "revision_conflict", "stale_generation", "permission_denied", "profile_mismatch",
+    "invalid_params", "invalid_project", "admission_conflict", "session_busy",
+    "retained_receipts", "runtime_coordination_required", "unknown_execution",
+    "not_found", "mutation_identity_required", "session_pinned",
+)
 
 internal fun Throwable.isDashboardAuthProviderUnavailable(): Boolean {
     var current: Throwable? = this

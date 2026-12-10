@@ -336,6 +336,19 @@
     <string name="error_classify_repair">Re-pair</string>
     <string name="error_classify_retry">Retry</string>
     <string name="error_classify_open_settings">Open Settings</string>
+    <string name="error_classify_session_delete">Couldn\'t delete session</string>
+    <string name="error_classify_session_delete_body">The server refused to delete this session. The session list was restored; try again from the session list.</string>
+    <string name="error_classify_session_rename">Couldn\'t rename session</string>
+    <string name="error_classify_session_rename_body">The server refused to rename this session. The previous title was restored.</string>
+    <string name="error_classify_session_pin">Couldn\'t pin or unpin session</string>
+    <string name="error_classify_session_archive">Couldn\'t archive or restore session</string>
+    <string name="error_classify_session_archive_body">The server refused to update this session\'s archive state. The change was rolled back.</string>
+    <string name="error_classify_session_metadata_body">The server refused to update this session. The change was rolled back; refresh the session list and try again.</string>
+    <string name="error_classify_session_conflict">Session changed on the server</string>
+    <string name="error_classify_session_conflict_body">Someone else changed this session first. Refresh the session list, then try again.</string>
+    <string name="error_classify_relay_not_configured">Relay not configured</string>
+    <string name="error_classify_relay_not_configured_body">Pair this device with the Relay plugin first — open Settings → Relay pairing. Dashboard (gateway) features work without it.</string>
+    <string name="profile_inspector_no_profile_name">No profile name supplied</string>
 
     <!-- Connection wizard — Connect page essentials -->
     <string name="cw_connect_to_hermes">Add gateway</string>
@@ -1408,6 +1421,7 @@
     <string name="about_updates_latest">You\'re on the latest release</string>
     <string name="about_updates_available">Update available — v%1$s</string>
     <string name="about_updates_failed">Check failed: %1$s</string>
+    <string name="about_updates_timeout">Network timed out — check your connection and try again</string>
     <string name="about_download">Download</string>
     <string name="about_check">Check</string>
     <string name="about_github">GitHub</string>

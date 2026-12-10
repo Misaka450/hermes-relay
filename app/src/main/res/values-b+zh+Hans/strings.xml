@@ -301,6 +301,19 @@
     <string name="error_classify_repair">重新配对</string>
     <string name="error_classify_retry">重试</string>
     <string name="error_classify_open_settings">打开设置</string>
+    <string name="error_classify_session_delete">无法删除会话</string>
+    <string name="error_classify_session_delete_body">服务器拒绝了删除请求，已恢复会话列表，请从会话列表重试。</string>
+    <string name="error_classify_session_rename">无法重命名会话</string>
+    <string name="error_classify_session_rename_body">服务器拒绝了重命名请求，已恢复为原标题。</string>
+    <string name="error_classify_session_pin">无法固定或取消固定会话</string>
+    <string name="error_classify_session_archive">无法归档或恢复会话</string>
+    <string name="error_classify_session_archive_body">服务器拒绝了归档状态更新，已回滚此次更改。</string>
+    <string name="error_classify_session_metadata_body">服务器拒绝更新此会话，已回滚此次更改；请刷新会话列表后重试。</string>
+    <string name="error_classify_session_conflict">会话已在服务器上更改</string>
+    <string name="error_classify_session_conflict_body">已有其他更改先行提交。请刷新会话列表后再重试。</string>
+    <string name="error_classify_relay_not_configured">Relay 未配置</string>
+    <string name="error_classify_relay_not_configured_body">请先在「设置 → Relay 配对」完成配对；仅用网关（Dashboard）功能时无需配对。</string>
+    <string name="profile_inspector_no_profile_name">未提供配置名称</string>
 
     <!-- 连接向导 —— Connect 页核心文案 -->
     <string name="cw_connect_to_hermes">添加网关</string>
@@ -1208,6 +1221,7 @@
     <string name="about_updates_latest">已是最新版本</string>
     <string name="about_updates_available">有更新——v%1$s</string>
     <string name="about_updates_failed">检查失败：%1$s</string>
+    <string name="about_updates_timeout">网络超时，请检查连接后重试</string>
     <string name="about_download">下载</string>
     <string name="about_check">检查</string>
     <string name="about_github">GitHub</string>

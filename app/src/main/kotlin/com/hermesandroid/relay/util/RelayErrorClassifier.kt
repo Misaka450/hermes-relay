@@ -46,6 +46,10 @@ private fun titlePrefix(context: String?, ctx: Context?): String = ctx?.let { c 
         "save_and_test" -> c.getString(R.string.error_classify_save_and_test)
         "media_fetch" -> c.getString(R.string.error_classify_media_fetch)
         "send_message" -> c.getString(R.string.error_classify_send_message)
+        "delete_profile_session" -> c.getString(R.string.error_classify_session_delete)
+        "rename_profile_session" -> c.getString(R.string.error_classify_session_rename)
+        "pin_profile_session" -> c.getString(R.string.error_classify_session_pin)
+        "archive_profile_session" -> c.getString(R.string.error_classify_session_archive)
         else -> c.getString(R.string.error_classify_generic)
     }
 } ?: when (context) {
@@ -57,6 +61,10 @@ private fun titlePrefix(context: String?, ctx: Context?): String = ctx?.let { c 
     "save_and_test" -> "Relay check failed"
     "media_fetch" -> "Couldn't fetch attachment"
     "send_message" -> "Couldn't send message"
+    "delete_profile_session" -> "Couldn't delete session"
+    "rename_profile_session" -> "Couldn't rename session"
+    "pin_profile_session" -> "Couldn't pin or unpin session"
+    "archive_profile_session" -> "Couldn't archive or restore session"
     else -> "Something went wrong"
 }
 
@@ -71,6 +79,9 @@ private fun nullFallback(context: String?, ctx: Context?): HumanError {
             "save_and_test" -> c.getString(R.string.error_classify_save_and_test) + " — " + c.getString(R.string.error_classify_generic).lowercase()
             "media_fetch" -> c.getString(R.string.error_classify_media_fetch) + " — " + c.getString(R.string.error_classify_generic).lowercase()
             "send_message" -> c.getString(R.string.error_classify_send_message) + " — " + c.getString(R.string.error_classify_generic).lowercase()
+            "delete_profile_session" -> c.getString(R.string.error_classify_session_delete_body)
+            "rename_profile_session" -> c.getString(R.string.error_classify_session_rename_body)
+            "archive_profile_session" -> c.getString(R.string.error_classify_session_archive_body)
             else -> c.getString(R.string.error_classify_generic) + " — " + c.getString(R.string.error_classify_generic).lowercase()
         }
     } ?: when (context) {
@@ -82,10 +93,18 @@ private fun nullFallback(context: String?, ctx: Context?): HumanError {
         "save_and_test" -> "Relay check failed — no details available"
         "media_fetch" -> "Couldn't fetch attachment — no details available"
         "send_message" -> "Couldn't send message — no details available"
+        "delete_profile_session" -> "The server refused to delete this session. The session list was restored; try again from the session list."
+        "rename_profile_session" -> "The server refused to rename this session. The previous title was restored."
+        "archive_profile_session" -> "The server refused to update this session's archive state. The change was rolled back."
         else -> "Something went wrong — no details available"
     }
     return HumanError(title = titlePrefix(context, ctx), body = base, retryable = false)
 }
+
+private val SESSION_WRITE_CONTEXTS = setOf(
+    "delete_profile_session", "rename_profile_session",
+    "pin_profile_session", "archive_profile_session",
+)
 
 private val LEGACY_HTTP_STATUS = Regex("""^(?:http(?: error)?|api error|relay responded http) ([1-5]\d{2})(?=\s|:|$)""")
 
@@ -272,11 +291,45 @@ private fun classifyErrorInternal(t: Throwable?, context: String?, ctx: Context?
                 title = ctx?.getString(R.string.error_classify_endpoint) ?: "Endpoint not found",
                 body = "The requested Dashboard resource or endpoint is unavailable.",
             )
-            else -> HumanError(
-                title = titlePrefix(context, ctx),
-                body = "The Dashboard request failed (HTTP ${t.statusCode}).",
-                retryable = t.statusCode == 408 || t.statusCode == 429 || t.statusCode >= 500,
-            )
+            else -> {
+                // Hermes 1.0 fenced session writes answer 409 with a reason code
+                // in the body (revision_conflict, session_busy, …). Name the
+                // conflict in the user's language; the raw DashboardHttpException
+                // (with its HTTP detail) still lands in the diagnostics log.
+                val detail = t.message.orEmpty()
+                if (context in SESSION_WRITE_CONTEXTS && (t.statusCode == 409 ||
+                        detail.contains("revision_conflict", ignoreCase = true) ||
+                        detail.contains("stale_generation", ignoreCase = true) ||
+                        detail.contains("session_busy", ignoreCase = true) ||
+                        detail.contains("admission_conflict", ignoreCase = true))) {
+                    HumanError(
+                        title = ctx?.getString(R.string.error_classify_session_conflict)
+                            ?: "Session changed on the server",
+                        body = ctx?.getString(R.string.error_classify_session_conflict_body)
+                            ?: "Someone else changed this session first. Refresh the session list, then try again.",
+                        retryable = true,
+                        actionLabel = ctx?.getString(R.string.error_classify_retry) ?: "Retry",
+                    )
+                } else if (context in SESSION_WRITE_CONTEXTS) {
+                    HumanError(
+                        title = titlePrefix(context, ctx),
+                        body = ctx?.getString(R.string.error_classify_session_metadata_body)
+                            ?: "The server refused to update this session. The change was rolled back; refresh the session list and try again.",
+                        retryable = t.statusCode >= 500,
+                        actionLabel = if (t.statusCode >= 500) {
+                            ctx?.getString(R.string.error_classify_retry) ?: "Retry"
+                        } else {
+                            null
+                        },
+                    )
+                } else {
+                    HumanError(
+                        title = titlePrefix(context, ctx),
+                        body = "The Dashboard request failed (HTTP ${t.statusCode}).",
+                        retryable = t.statusCode == 408 || t.statusCode == 429 || t.statusCode >= 500,
+                    )
+                }
+            }
         }
     }
 
@@ -348,15 +401,40 @@ private fun classifyErrorInternal(t: Throwable?, context: String?, ctx: Context?
             retryable = false,
             actionLabel = ctx?.getString(R.string.error_classify_open_settings) ?: "Open Settings",
         )
-        is IllegalStateException -> HumanError(
-            title = titlePrefix(context, ctx),
-            // Voice routing throws IllegalStateException with actionable copy
-            // ("needs dashboard sign-in — open Manage"); preserve it instead
-            // of rewriting every not-ready state into relay advice.
-            body = t.message?.takeIf { it.isNotBlank() }
-                ?: "Not ready — check that the relay is paired and online",
-            retryable = true,
-        )
+        is IllegalStateException -> when {
+            // ChatViewModel's session writers raise an English sentinel; the
+            // user must see the localized copy for their action instead. The
+            // raw exception still lands in the diagnostics log via classifyError.
+            context in SESSION_WRITE_CONTEXTS -> HumanError(
+                title = titlePrefix(context, ctx),
+                body = when (context) {
+                    "delete_profile_session" -> ctx?.getString(R.string.error_classify_session_delete_body)
+                        ?: "The server refused to delete this session. The session list was restored; try again from the session list."
+                    "rename_profile_session" -> ctx?.getString(R.string.error_classify_session_rename_body)
+                        ?: "The server refused to rename this session. The previous title was restored."
+                    "archive_profile_session" -> ctx?.getString(R.string.error_classify_session_archive_body)
+                        ?: "The server refused to update this session's archive state. The change was rolled back."
+                    else -> ctx?.getString(R.string.error_classify_session_metadata_body)
+                        ?: "The server refused to update this session. The change was rolled back; refresh the session list and try again."
+                },
+                retryable = true,
+            )
+            "relay url not configured" in msg -> HumanError(
+                title = ctx?.getString(R.string.error_classify_relay_not_configured) ?: "Relay not configured",
+                body = ctx?.getString(R.string.error_classify_relay_not_configured_body)
+                    ?: "Pair this device with the Relay plugin first — open Settings → Relay pairing. Dashboard (gateway) features work without it.",
+                retryable = false,
+            )
+            else -> HumanError(
+                title = titlePrefix(context, ctx),
+                // Voice routing throws IllegalStateException with actionable copy
+                // ("needs dashboard sign-in — open Manage"); preserve it instead
+                // of rewriting every not-ready state into relay advice.
+                body = t.message?.takeIf { it.isNotBlank() }
+                    ?: "Not ready — check that the relay is paired and online",
+                retryable = true,
+            )
+        }
         is IOException -> {
             if ("timeout" in msg) {
                 HumanError(

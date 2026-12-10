@@ -117,7 +117,14 @@ fun ModelPickerSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(text = stringResource(R.string.model_picker_model), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "${modelOptions.size} models",
+                        // Localized count of the rendered list. Note this is
+                        // the gateway RPC pipeline total and intentionally
+                        // differs from the Manage popup (Dashboard REST,
+                        // disabled/excluded providers dropped): the two
+                        // surfaces use different sources by design, so the
+                        // count here counts its own list (test report
+                        // 2026-12-10: 311 here vs 285 there).
+                        text = stringResource(R.string.model_picker_count, modelOptions.size),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

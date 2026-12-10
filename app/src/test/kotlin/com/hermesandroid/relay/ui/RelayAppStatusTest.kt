@@ -394,7 +394,7 @@ class RelayAppStatusTest {
     }
 
     @Test
-    fun `gateway footer calls the authenticated Dashboard origin HTTP`() {
+    fun `gateway footer calls the authenticated Dashboard origin HTTPS`() {
         val connection = connection(
             dashboardUrl = "http://192.168.1.20:9119",
             authenticatedDashboardOrigin = "https://hermes.example.com",
@@ -410,7 +410,7 @@ class RelayAppStatusTest {
             effectiveDashboardUrl = connection.resolvedDashboardUrl,
         )
 
-        assertEquals("HTTP", resolveFooterRouteLabel(status, route, fallbackLabel = "Hermes"))
+        assertEquals("HTTPS", resolveFooterRouteLabel(status, route, fallbackLabel = "Hermes"))
     }
 
     @Test
