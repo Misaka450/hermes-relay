@@ -41,7 +41,9 @@ jobs:
           HERMES_KEYSTORE_PASSWORD: ${{ secrets.HERMES_KEYSTORE_PASSWORD }}
           HERMES_KEY_PASSWORD: ${{ secrets.HERMES_KEY_PASSWORD }}
           HERMES_KEY_ALIAS: ${{ secrets.HERMES_KEY_ALIAS }}
-        run: ./gradlew :app:assembleSideloadRelease --console=plain
+        # Fork ships arm64-only APKs (~51 MB vs ~166 MB universal): real
+        # devices are arm64-v8a; emulators (x86_64) use a local debug build.
+        run: ./gradlew :app:assembleSideloadRelease -Phermes.devAbi=arm64-v8a --console=plain
 
       - name: Upload APK
         uses: actions/upload-artifact@v7

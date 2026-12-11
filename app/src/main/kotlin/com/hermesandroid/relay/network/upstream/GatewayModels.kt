@@ -1022,8 +1022,14 @@ internal fun modelOptionsIdentityToPublish(
     hasLiveSession: Boolean,
     sessionIdentity: GatewayModelIdentity?,
     options: GatewayModelOptions,
+    pendingOverride: GatewayModelIdentity? = null,
 ): GatewayModelIdentity? = when {
     catalogOnly -> null
+    // A user's just-committed (or still-pending) pick wins over the client's
+    // cached session identity: the gateway may not have echoed the new model
+    // via session.info yet, and republishing the stale identity here is what
+    // reverted the picker to the previous model after a Refresh.
+    pendingOverride != null -> pendingOverride
     hasLiveSession && sessionIdentity != null -> sessionIdentity
     else -> GatewayModelIdentity(options.currentModel, options.currentProvider)
 }

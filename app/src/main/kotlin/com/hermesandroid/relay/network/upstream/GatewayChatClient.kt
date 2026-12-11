@@ -390,6 +390,19 @@ class GatewayChatClient(
     val serverModelIdentity: StateFlow<GatewayModelIdentity?> = _serverModelIdentity.asStateFlow()
 
     /**
+     * Publish a locally-committed model identity (a `session.mutate` /
+     * `config.set` receipt the caller already validated) into the identity
+     * flows, so a later picker Refresh republishes THIS identity instead of
+     * the stale pre-mutation snapshot still cached in [_serverModelIdentity].
+     * Does not touch reasoning identity — effort is session info's domain.
+     */
+    fun publishCommittedModelIdentity(identity: GatewayModelIdentity) {
+        _serverModel.value = identity.model.takeIf { it.isNotBlank() }
+        _serverProvider.value = identity.provider.takeIf { it.isNotBlank() }
+        _serverModelIdentity.value = identity
+    }
+
+    /**
      * Active reasoning EFFORT from `session.info` (string; "" when reasoning is
      * disabled). The reasoning DISPLAY mode is NOT on session.info — it stays a
      * `config.get reasoning` concern ([getReasoningSettings]). Only ever set to a
@@ -1082,6 +1095,12 @@ class GatewayChatClient(
         cancelledTurnDrain = null
         _serverTools.value = null
         _serverQueueSnapshot.value = null
+        // Identity flows are session-scoped too: a cleared session must not
+        // keep painting its model over the next draft/session.
+        _serverModel.value = null
+        _serverProvider.value = null
+        _serverModelIdentity.value = null
+        _serverReasoningIdentity.value = null
     }
 
     /**
@@ -3886,8 +3905,22 @@ class GatewayChatClient(
      * Shared by the `session.info` event handler and the `session.resume` RPC
      * result — the resume response embeds the same `info` object, so reopening a
      * session can paint its real model up front rather than waiting for a turn.
+     *
+     * [scopedFrame] is true when the payload arrived on a session-stamped frame
+     * (or a session-scoped RPC result) — the only paths allowed to mint model
+     * identity while a session is bound. An unscoped frame's model/provider
+     * (and reasoning identity) is ignored so a foreign/global broadcast can't
+     * repaint the bound session; everything else still applies.
      */
-    private fun applySessionInfo(info: JsonObject) {
+    private fun applySessionInfo(info: JsonObject, scopedFrame: Boolean = true) {
+        // A session-scoped frame whose embedded stored id names a DIFFERENT
+        // session than the bound one must never paint identity here. (Frames
+        // are already sid-filtered by the caller; resume results embed the
+        // requested session's id, so this is belt-and-braces against a
+        // result/result race across a session switch.)
+        val frameStoredId = info.stringField("stored_session_id")?.takeIf { it.isNotBlank() }
+        val identityScoped = scopedFrame &&
+            (frameStoredId == null || storedSessionId == null || frameStoredId == storedSessionId)
         val contract = (info["desktop_contract"] as? JsonPrimitive)?.intOrNull
         if (contract != null && contract < 3) {
             _approvalModeCapability.value = GatewayApprovalModeCapability.Unsupported
@@ -3902,7 +3935,7 @@ class GatewayChatClient(
         }
         val model = info.stringField("model")?.takeIf { it.isNotBlank() }
         val provider = info.stringField("provider")?.takeIf { it.isNotBlank() }
-        if (info.containsKey("model")) {
+        if (identityScoped && info.containsKey("model")) {
             // session.info/session.resume is an identity snapshot. An absent
             // provider must clear the prior session's provider instead of
             // making a resumed turn look coherently bound to stale state.
@@ -3918,7 +3951,7 @@ class GatewayChatClient(
         // the chip; display mode is config.get-only, not here.
         val reasoningEffort = info.stringField("reasoning_effort")?.takeIf { it.isNotBlank() }
         reasoningEffort?.let { _serverReasoningEffort.value = it }
-        if (info.containsKey("model")) {
+        if (identityScoped && info.containsKey("model")) {
             _serverReasoningIdentity.value = if (
                 model != null && provider != null && reasoningEffort != null
             ) GatewayReasoningIdentity(
@@ -3972,6 +4005,14 @@ class GatewayChatClient(
     private fun applySessionResultInfo(result: JsonObject) {
         _serverProject.value = null
         _serverTools.value = null
+        // Model identity is session-scoped: drop the PRIOR session's identity
+        // before seeding this session's info, so a result without an embedded
+        // `info` (or a switch racing the next frame) can never keep showing
+        // the previous session's model. The embedded info below re-mints it.
+        _serverModel.value = null
+        _serverProvider.value = null
+        _serverModelIdentity.value = null
+        _serverReasoningIdentity.value = null
         // todo_state rides on CanonicalSnapshot/resume results (null means the
         // session has no todo list). Seed it here so the UI shows the current
         // list before the next todo.updated frame; the revision guard in the
@@ -5274,13 +5315,24 @@ class GatewayChatClient(
         // the active personality here — for our own session only — so a
         // `/personality`, desktop, or TUI change keeps the app in sync. Falls
         // through to the turn dispatch below so an in-flight turn still sees it.
+        //
+        // Identity (model/provider) from a frame WITHOUT a session id is NOT
+        // trusted while a live session is bound: upstream `_emit` always stamps
+        // `params.session_id`, so a sid-less frame is a legacy/global broadcast
+        // or a replay residue, and `broadcast_session_info()` re-emits every
+        // other live session (desktop tabs included) on this same socket. One
+        // such frame previously painted a foreign session's model (e.g.
+        // agnes-*) over the bound session. The rest of the info (personality,
+        // yolo, tools…) stays connection-level as before; only identity is
+        // gated. With no live session bound there is nothing to protect, so
+        // the legacy behavior applies.
         if (type == "session.info" &&
             (eventSessionId == null || eventSessionId == liveSessionId)
         ) {
             // Connection-level session info (model / provider / effort / persona /
             // yolo / fast / usage) — shared with the session.resume result via
             // applySessionInfo so both paths stay in lockstep.
-            payload?.let { applySessionInfo(it) }
+            payload?.let { applySessionInfo(it, scopedFrame = eventSessionId != null) }
             val ownedTurn = activeTurn
             if (!eventSessionId.isNullOrBlank() &&
                 eventSessionId == liveSessionId &&

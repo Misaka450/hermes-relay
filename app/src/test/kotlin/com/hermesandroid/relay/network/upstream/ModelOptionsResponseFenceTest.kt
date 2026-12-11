@@ -51,4 +51,47 @@ class ModelOptionsResponseFenceTest {
             ),
         )
     }
+
+    @Test
+    fun pendingPickWinsOverStaleSessionSnapshot() {
+        // A picker Refresh between the optimistic pick and the mutate receipt
+        // must republish the pick, not the pre-mutation session snapshot.
+        val pending = GatewayModelIdentity("picked-model", "picked-provider")
+        val options = GatewayModelOptions(
+            providers = emptyList(),
+            currentModel = "server-default",
+            currentProvider = "server",
+        )
+
+        assertEquals(
+            pending,
+            modelOptionsIdentityToPublish(
+                catalogOnly = false,
+                hasLiveSession = true,
+                sessionIdentity = GatewayModelIdentity("session-model", "session-provider"),
+                options = options,
+                pendingOverride = pending,
+            ),
+        )
+    }
+
+    @Test
+    fun catalogOnlyStillSuppressesPendingPick() {
+        val pending = GatewayModelIdentity("picked-model", "picked-provider")
+        val options = GatewayModelOptions(
+            providers = emptyList(),
+            currentModel = "server-default",
+            currentProvider = "server",
+        )
+
+        assertNull(
+            modelOptionsIdentityToPublish(
+                catalogOnly = true,
+                hasLiveSession = true,
+                sessionIdentity = GatewayModelIdentity("session-model", "session-provider"),
+                options = options,
+                pendingOverride = pending,
+            ),
+        )
+    }
 }

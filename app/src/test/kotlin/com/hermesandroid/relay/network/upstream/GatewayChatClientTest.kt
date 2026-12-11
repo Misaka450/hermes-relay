@@ -4549,6 +4549,84 @@ class GatewayChatClientTest {
     }
 
     @Test
+    fun `sid-less session info cannot repaint model identity`() {
+        // Replay frames (and any frame without a sid) arrive outside the
+        // live stream's scoping; they may refresh tools/personality but must
+        // never repaint the identity the live session established.
+        val recorder = Recorder()
+        client.sendTurn("stored-1", "hi", null, recorder.callbacks) {
+            recorder.preflightFailures += it
+        }
+        val serverWs = harness.awaitServerSocket()
+        harness.awaitRpc("session.resume")
+        harness.awaitRpc("prompt.submit")
+        serverWs.send(
+            harness.eventFrame(
+                "session.info",
+                buildJsonObject {
+                    put("model", "deepseek-v3")
+                    put("provider", "opencode")
+                    put("reasoning_effort", "max")
+                },
+                "live-resumed",
+            ),
+        )
+        waitUntil { client.serverProvider.value == "opencode" }
+
+        serverWs.send(
+            harness.eventFrame(
+                "session.info",
+                buildJsonObject {
+                    put("model", "agnes-2")
+                    put("provider", "openrouter")
+                    put("reasoning_effort", "low")
+                },
+                null,
+            ),
+        )
+        // Give the frame a chance to be (wrongly) applied, then assert the
+        // live identity survived untouched.
+        Thread.sleep(300)
+        assertEquals("deepseek-v3", client.serverModel.value)
+        assertEquals("opencode", client.serverProvider.value)
+        assertEquals(
+            GatewayModelIdentity(model = "deepseek-v3", provider = "opencode"),
+            client.serverModelIdentity.value,
+        )
+        assertEquals("max", client.serverReasoningIdentity.value?.effort)
+    }
+
+    @Test
+    fun `clearSession drops model identity flows`() {
+        val recorder = Recorder()
+        client.sendTurn("stored-1", "hi", null, recorder.callbacks) {
+            recorder.preflightFailures += it
+        }
+        val serverWs = harness.awaitServerSocket()
+        harness.awaitRpc("session.resume")
+        harness.awaitRpc("prompt.submit")
+        serverWs.send(
+            harness.eventFrame(
+                "session.info",
+                buildJsonObject {
+                    put("model", "deepseek-v3")
+                    put("provider", "opencode")
+                    put("reasoning_effort", "max")
+                },
+                "live-resumed",
+            ),
+        )
+        waitUntil { client.serverProvider.value == "opencode" }
+
+        client.clearSession()
+
+        assertNull(client.serverModel.value)
+        assertNull(client.serverProvider.value)
+        assertNull(client.serverModelIdentity.value)
+        assertNull(client.serverReasoningIdentity.value)
+    }
+
+    @Test
     fun `approval mode get and set use profile config without session yolo scope`() {
         harness.approvalMode = "smart"
 

@@ -53,6 +53,24 @@ class ProviderUsageRepository(
 }
 
 internal fun providerUsageFromUpstreamBars(root: JsonObject): ProviderUsageResponse? {
+    // Upstream answers ok:true/available:false with NO reason field when the
+    // account is not logged in, the portal fetch failed, or the plan has no
+    // monthly grant (e.g. usage-window plans). Returning null there made the
+    // UI claim "update Hermes / install the Relay plugin" — wrong for a
+    // current install. Surface an honest unavailable row instead; only an
+    // absent `available` key (older owner without the field) stays null.
+    if (root.boolean("available") == false) {
+        return ProviderUsageResponse(
+            providers = listOf(
+                ProviderUsageProvider(
+                    id = "nous",
+                    displayName = "Nous",
+                    status = ProviderUsageProvider.STATUS_UNAVAILABLE,
+                    source = "upstream:usage.bars",
+                ),
+            ),
+        )
+    }
     if (root.boolean("available") != true) return null
 
     val renewsAt = root.string("renews_at")

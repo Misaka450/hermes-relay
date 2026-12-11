@@ -1464,6 +1464,7 @@ class ChatViewModel : ViewModel() {
                         hasLiveSession = hasLiveGatewaySession(),
                         sessionIdentity = gateway.serverModelIdentity.value,
                         options = it,
+                        pendingOverride = pendingModelOverrideIdentity(),
                     )?.let { identity ->
                         _gatewayCurrentModel.value = identity.model
                         _gatewayCurrentProvider.value = identity.provider
@@ -1633,6 +1634,20 @@ class ChatViewModel : ViewModel() {
     val selectedProviderOverride: StateFlow<String?> = _selectedProviderOverride.asStateFlow()
     private val apiSessionModelLocks = mutableMapOf<String, ApiModelSelectionAck.Locked>()
 
+    /**
+     * The user's explicit/just-committed model pick as a publishable identity,
+     * or null when no pick is in flight. Provider falls back to the currently
+     * displayed gateway provider so a model-only pick still publishes a
+     * coherent pair; the mutate receipt replaces both once committed.
+     */
+    private fun pendingModelOverrideIdentity(): GatewayModelIdentity? {
+        val model = _selectedModelOverride.value?.takeIf { it.isNotBlank() } ?: return null
+        val provider = _selectedProviderOverride.value?.takeIf { it.isNotBlank() }
+            ?: _gatewayCurrentProvider.value.takeIf { it.isNotBlank() }
+            ?: return null
+        return GatewayModelIdentity(model = model, provider = provider)
+    }
+
     /** Active provider/model capability contract used by every reasoning control and send path. */
     fun reasoningEffortAvailability(): ReasoningEffortAvailability {
         val identity = reasoningEffortIdentity()
@@ -1757,6 +1772,7 @@ class ChatViewModel : ViewModel() {
                     hasLiveSession = hasLiveGatewaySession(),
                     sessionIdentity = gatewayClient?.serverModelIdentity?.value,
                     options = options,
+                    pendingOverride = pendingModelOverrideIdentity(),
                 )?.let { identity ->
                     _gatewayCurrentModel.value = identity.model
                     _gatewayCurrentProvider.value = identity.provider
@@ -1986,6 +2002,7 @@ class ChatViewModel : ViewModel() {
                     )
                     _gatewayCurrentModel.value = committed.model
                     _gatewayCurrentProvider.value = committed.provider
+                    gateway.publishCommittedModelIdentity(committed)
                     result.stringValue("warning")
                         ?.takeIf(String::isNotBlank)
                         ?.let(_transientNotice::tryEmit)
@@ -2070,6 +2087,7 @@ class ChatViewModel : ViewModel() {
                     )
                     _gatewayCurrentModel.value = committed.model
                     _gatewayCurrentProvider.value = committed.provider
+                    gateway.publishCommittedModelIdentity(committed)
                     result.stringValue("warning")
                         ?.takeIf(String::isNotBlank)
                         ?.let(_transientNotice::tryEmit)
@@ -5034,15 +5052,33 @@ class ChatViewModel : ViewModel() {
             launch {
                 client.serverModelIdentity.collect { identity ->
                     if (gatewayClient !== client || identity == null) return@collect
-                    _gatewayCurrentModel.value = identity.model
-                    _gatewayCurrentProvider.value = identity.provider
-                    // A session.info identity is authoritative and coherent.
-                    // Retaining a pending override after an acknowledgement or
-                    // external Desktop/TUI switch can otherwise pair its stale
-                    // model with the newly reported provider.
-                    if (_selectedModelOverride.value != null) {
-                        _selectedModelOverride.value = null
-                        _selectedProviderOverride.value = null
+                    // The gateway identity is authoritative for what the session
+                    // RUNS — but an optimistic pick that hasn't been acked yet
+                    // must not be clobbered by a stale/pre-mutation snapshot
+                    // (e.g. the session.resume inside setModel repaints the OLD
+                    // model before session.mutate commits). Only an identity
+                    // that MATCHES the pending override counts as its ack (or
+                    // an external Desktop/TUI switch while no pick is pending);
+                    // anything else keeps the override and the committed pick
+                    // already painted by the mutate receipt.
+                    val overrideModel = _selectedModelOverride.value
+                    val overrideProvider = _selectedProviderOverride.value
+                    val isOverrideAck = !overrideModel.isNullOrBlank() &&
+                        overrideModel == identity.model &&
+                        (overrideProvider == null ||
+                            overrideProvider.equals(identity.provider, ignoreCase = true))
+                    // A pending (unacked) pick owns the display: a stale
+                    // pre-mutation snapshot must neither repaint
+                    // _gatewayCurrent* nor clear the override. An acked pick
+                    // (or no pick / external switch) paints the identity and
+                    // clears the override so it can't re-apply stale pairing.
+                    if (isOverrideAck || overrideModel.isNullOrBlank()) {
+                        _gatewayCurrentModel.value = identity.model
+                        _gatewayCurrentProvider.value = identity.provider
+                        if (isOverrideAck) {
+                            _selectedModelOverride.value = null
+                            _selectedProviderOverride.value = null
+                        }
                     }
                     transitionReasoningEffortIdentity()
                 }
@@ -9776,8 +9812,14 @@ class ChatViewModel : ViewModel() {
             val byInputId = pending.mapNotNull { row ->
                 row.inputId?.let { it to row }
             }.toMap()
+            val byAdmissionId = pending.associateBy { it.admissionId }
             queuedMessageItems.replaceAll { item ->
+                // Match by input_id first (the stable submission id); fall back
+                // to admission_id, which the submit receipt already bound onto
+                // the row — an input_id mismatch (e.g. owner echoes a different
+                // correlation id) must not strip a steerable row's controls.
                 val row = byInputId[item.submissionId]
+                    ?: item.admissionId?.let { byAdmissionId[it] }
                 if (row == null) {
                     if (item.admissionId == null) item else item.copy(admissionId = null, controls = null, steering = false)
                 } else {
@@ -9816,9 +9858,16 @@ class ChatViewModel : ViewModel() {
     private fun bindAdmissionToQueuedMessage(messageId: String, admission: GatewayAdmissionStatus) {
         val index = queuedMessageItems.indexOfFirst { it.id == messageId }
         if (index < 0) return
+        // If the latest owner snapshot already lists this admission, inherit
+        // its advertised controls now — the receipt itself carries none, and
+        // waiting for the next snapshot to bind controls would hide Steer.
+        val snapshotRow = serverQueueSnapshot?.pending?.firstOrNull { it.admissionId == admission.admissionId }
         queuedMessageItems[index] = queuedMessageItems[index].copy(
             admissionId = admission.admissionId,
+            controls = snapshotRow?.controls ?: queuedMessageItems[index].controls,
+            steering = snapshotRow?.steering ?: queuedMessageItems[index].steering,
         )
+        publishQueuedMessages()
         persistQueueChanges()
     }
 

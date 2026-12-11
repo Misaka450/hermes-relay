@@ -41,10 +41,26 @@ class ProviderUsageRepositoryTest {
     }
 
     @Test
-    fun unavailableUpstreamUsageIsCapabilityAbsence() {
-        assertNull(providerUsageFromUpstreamBars(buildJsonObject {
+    fun unavailableUpstreamUsageSurfacesUnavailableNousRow() {
+        // Upstream answers ok:true/available:false with no reason when the
+        // account is not logged in / portal fetch failed / window plan. The
+        // client must surface an unavailable Nous row, not null (which the UI
+        // renders as "update Hermes or install the Relay plugin").
+        val response = providerUsageFromUpstreamBars(buildJsonObject {
             put("ok", true)
             put("available", false)
+        })!!
+        val nous = response.providers.single()
+        assertEquals("nous", nous.id)
+        assertEquals(ProviderUsageProvider.STATUS_UNAVAILABLE, nous.status)
+        assertEquals("upstream:usage.bars", nous.source)
+    }
+
+    @Test
+    fun absentAvailableFlagStaysCapabilityAbsence() {
+        // Older owners without the available field: keep the null contract.
+        assertNull(providerUsageFromUpstreamBars(buildJsonObject {
+            put("ok", true)
         }))
     }
 
