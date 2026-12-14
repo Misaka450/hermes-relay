@@ -804,7 +804,11 @@ private fun VideoBody(attachment: Attachment) {
                 wantsToPlay = !player.playWhenReady
                 player.playWhenReady = wantsToPlay
             },
-            onSeek = { player.seekTo(it) },
+            onSeek = {
+                player.seekTo(it)
+                position = it.coerceAtLeast(0L)
+                savedPosition = position
+            },
             trailing = {
                 IconButton(
                     onClick = {
@@ -907,7 +911,10 @@ private fun AudioBody(attachment: Attachment) {
             position = position,
             duration = duration,
             onPlayPause = { if (player.isPlaying) player.pause() else player.play() },
-            onSeek = { player.seekTo(it) },
+            onSeek = {
+                player.seekTo(it)
+                position = it.coerceAtLeast(0L)
+            },
         )
     }
 }

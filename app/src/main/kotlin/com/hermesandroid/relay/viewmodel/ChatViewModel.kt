@@ -7112,6 +7112,16 @@ class ChatViewModel : ViewModel() {
                 _selectedModelOverride.value = null
                 _selectedProviderOverride.value = null
             }
+        } else {
+            // Gateway: a pending (unacked) model pick belongs to the session
+            // it was made in. Switching sessions must drop it — otherwise the
+            // identity collector (5076-5096) keeps the stale override on
+            // screen because the new session's identity never matches it,
+            // and pendingModelOverrideIdentity() keeps reporting the old pick
+            // to the picker. The switched-to session's own identity paints
+            // via session.info/resume.
+            _selectedModelOverride.value = null
+            _selectedProviderOverride.value = null
         }
         selectBackgroundProcessSession(sessionId)
         handler.clearMessages()

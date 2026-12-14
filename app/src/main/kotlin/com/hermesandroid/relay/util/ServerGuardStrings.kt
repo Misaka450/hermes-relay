@@ -177,7 +177,8 @@ object ServerGuardStrings {
                     matchedBody = true
                 }
                 trimmed == META_PRICING_URL -> Unit // already appended above
-                trimmed.startsWith("It lowers the barrier to entry for prototyping") -> {
+                trimmed.startsWith("It lowers the barrier to entry for prototyping") ||
+                    trimmed.startsWith("same model with no training on your data") -> {
                     out += resources.getString(R.string.server_guard_data_policy_body)
                     matchedBody = true
                 }
