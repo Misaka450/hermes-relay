@@ -37,6 +37,38 @@ internal class RenderedMessageState(initialValue: List<ChatMessage>) {
             }
         }
     }
+
+    /**
+     * Atomically replace the suffix-matched assistant row, building the new
+     * content from the list handed to [transform] — i.e. the current list at
+     * publish time, not a snapshot taken earlier. This is the streaming hot
+     * path: deltas are O(1) when the target row is the transcript tail (the
+     * common case — [resolveIndex] is trusted to check the tail first) and
+     * fall back to the caller's full scan otherwise, but the transform is
+     * always applied to the live list inside [MutableStateFlow.update], so a
+     * concurrent delta can never be overwritten by a stale snapshot copy.
+     *
+     * Returns true when a row was replaced. When [resolveIndex] reports -1
+     * (no matching row yet), returns false and publishes nothing; the caller
+     * owns row creation via the normalizing [update] path.
+     */
+    fun replaceAssistantRow(
+        resolveIndex: (List<ChatMessage>) -> Int,
+        transform: (ChatMessage) -> ChatMessage,
+    ): Boolean {
+        var replaced = false
+        mutable.update { current ->
+            val index = resolveIndex(current)
+            if (index !in current.indices) {
+                replaced = false
+                current
+            } else {
+                replaced = true
+                current.toMutableList().also { it[index] = transform(current[index]) }
+            }
+        }
+        return replaced
+    }
 }
 
 /**

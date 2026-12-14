@@ -2323,17 +2323,18 @@ class ChatHandler {
         // If all content was redirected to thinking, nothing left for main content
         if (processedDelta.isEmpty()) return
 
-        val messages = _messages.value
-        val index = lastAssistantIndexOf(messages, messageId)
-        if (index >= 0) {
+        val replaced = _messages.replaceAssistantRow(
+            resolveIndex = { current -> lastAssistantIndexOf(current, messageId) },
+            transform = { current ->
+                current.copy(content = current.content + processedDelta)
+            },
+        )
+        if (!replaced) {
             // Old behavior mapped over *every* row matching the id (both
             // aliases can appear after an id adoption). With tail-first
             // lookup we replace only the resolved row; any earlier
             // duplicate alias rows are settled (not streaming) and the
             // history reconcile owns them.
-            val current = messages[index]
-            _messages.replaceByIndex(index, current.copy(content = current.content + processedDelta))
-        } else {
             _messages.update { currentMessages ->
                 currentMessages + ChatMessage(
                     id = messageId,
@@ -3548,18 +3549,16 @@ class ChatHandler {
 
     fun onThinkingDelta(messageId: String, delta: String) {
         _isStreaming.value = true
-        val messages = _messages.value
-        val index = lastAssistantIndexOf(messages, messageId)
-        if (index >= 0) {
-            val current = messages[index]
-            _messages.replaceByIndex(
-                index,
+        val replaced = _messages.replaceAssistantRow(
+            resolveIndex = { current -> lastAssistantIndexOf(current, messageId) },
+            transform = { current ->
                 current.copy(
                     thinkingContent = current.thinkingContent + delta,
                     isThinkingStreaming = true,
-                ),
-            )
-        } else {
+                )
+            },
+        )
+        if (!replaced) {
             _messages.update { currentMessages ->
                 currentMessages + ChatMessage(
                     id = messageId,

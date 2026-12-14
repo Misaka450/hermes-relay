@@ -71,6 +71,40 @@ class RenderedMessageStateTest {
         assertEquals(second, state.value[1])
     }
 
+    @Test
+    fun replaceAssistantRow_buildsNewContentFromLiveListAtPublishTime() {
+        val first = message(id = "first", uiKey = "row-a", content = "A")
+        val state = RenderedMessageState(listOf(first))
+
+        // Simulate a concurrent delta landing between snapshot and publish:
+        // the second append must build on top of "B", not overwrite it.
+        val replacedFirst = state.replaceAssistantRow(
+            resolveIndex = { it.lastIndex },
+            transform = { it.copy(content = it.content + "B") },
+        )
+        val replacedSecond = state.replaceAssistantRow(
+            resolveIndex = { it.lastIndex },
+            transform = { it.copy(content = it.content + "C") },
+        )
+
+        assertEquals(true, replacedFirst)
+        assertEquals(true, replacedSecond)
+        assertEquals("ABC", state.value.single().content)
+    }
+
+    @Test
+    fun replaceAssistantRow_noMatchPublishesNothing() {
+        val state = RenderedMessageState(emptyList())
+
+        val replaced = state.replaceAssistantRow(
+            resolveIndex = { -1 },
+            transform = { it.copy(content = it.content + "x") },
+        )
+
+        assertEquals(false, replaced)
+        assertEquals(emptyList<ChatMessage>(), state.value)
+    }
+
     private fun message(id: String, uiKey: String, content: String) = ChatMessage(
         id = id,
         uiKey = uiKey,
