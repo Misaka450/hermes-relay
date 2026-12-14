@@ -35,6 +35,42 @@ class RenderedMessageStateTest {
         assertEquals(1, state.value.size)
     }
 
+    @Test
+    fun replaceByIndex_preservesIdentityAndOrderWhileUpdatingContent() {
+        val first = message(id = "first", uiKey = "row-a", content = "before")
+        val second = message(id = "second", uiKey = "row-b", content = "steady")
+        val state = RenderedMessageState(listOf(first, second))
+
+        state.replaceByIndex(0, first.copy(content = "after"))
+
+        assertEquals(listOf("row-a", "row-b"), state.value.map(ChatMessage::uiKey))
+        assertEquals(listOf("after", "steady"), state.value.map(ChatMessage::content))
+    }
+
+    @Test
+    fun replaceByIndex_mismatchedIdentityIsIgnored() {
+        val original = message(id = "first", uiKey = "row-a", content = "before")
+        val state = RenderedMessageState(listOf(original))
+
+        state.replaceByIndex(0, message(id = "other", uiKey = "row-b", content = "wrong"))
+
+        assertEquals(listOf(original), state.value)
+    }
+
+    @Test
+    fun replaceByIndex_doesNotChangeOtherSlots() {
+        val first = message(id = "first", uiKey = "row-a", content = "before")
+        val second = message(id = "second", uiKey = "row-b", content = "steady")
+        val state = RenderedMessageState(listOf(first, second))
+
+        state.replaceByIndex(0, first.copy(content = "after"))
+
+        // The public update boundary normalizes duplicate uiKeys, so this
+        // verifies the fast path preserves the other slot and list ordering.
+        assertEquals(listOf("row-a", "row-b"), state.value.map(ChatMessage::uiKey))
+        assertEquals(second, state.value[1])
+    }
+
     private fun message(id: String, uiKey: String, content: String) = ChatMessage(
         id = id,
         uiKey = uiKey,

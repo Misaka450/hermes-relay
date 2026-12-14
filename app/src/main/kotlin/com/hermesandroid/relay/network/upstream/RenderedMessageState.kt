@@ -26,6 +26,17 @@ internal class RenderedMessageState(initialValue: List<ChatMessage>) {
     fun update(transform: (List<ChatMessage>) -> List<ChatMessage>) {
         mutable.update { current -> normalizeRenderedMessages(transform(current)) }
     }
+
+    /** Replace one already-rendered row without rescanning the transcript. */
+    fun replaceByIndex(index: Int, message: ChatMessage) {
+        mutable.update { current ->
+            if (index !in current.indices || current[index].uiKey != message.uiKey) {
+                current
+            } else {
+                current.toMutableList().also { it[index] = message }
+            }
+        }
+    }
 }
 
 /**

@@ -2323,18 +2323,19 @@ class ChatHandler {
         // If all content was redirected to thinking, nothing left for main content
         if (processedDelta.isEmpty()) return
 
-        _messages.update { messages ->
-            val index = lastAssistantIndexOf(messages, messageId)
-            if (index >= 0) {
-                // Old behavior mapped over *every* row matching the id (both
-                // aliases can appear after an id adoption). With tail-first
-                // lookup we replace only the resolved row; any earlier
-                // duplicate alias rows are settled (not streaming) and the
-                // history reconcile owns them.
-                val current = messages[index]
-                messages.withReplaced(index, current.copy(content = current.content + processedDelta))
-            } else {
-                messages + ChatMessage(
+        val messages = _messages.value
+        val index = lastAssistantIndexOf(messages, messageId)
+        if (index >= 0) {
+            // Old behavior mapped over *every* row matching the id (both
+            // aliases can appear after an id adoption). With tail-first
+            // lookup we replace only the resolved row; any earlier
+            // duplicate alias rows are settled (not streaming) and the
+            // history reconcile owns them.
+            val current = messages[index]
+            _messages.replaceByIndex(index, current.copy(content = current.content + processedDelta))
+        } else {
+            _messages.update { currentMessages ->
+                currentMessages + ChatMessage(
                     id = messageId,
                     role = MessageRole.ASSISTANT,
                     content = processedDelta,
@@ -3547,19 +3548,20 @@ class ChatHandler {
 
     fun onThinkingDelta(messageId: String, delta: String) {
         _isStreaming.value = true
-        _messages.update { messages ->
-            val index = lastAssistantIndexOf(messages, messageId)
-            if (index >= 0) {
-                val current = messages[index]
-                messages.withReplaced(
-                    index,
-                    current.copy(
-                        thinkingContent = current.thinkingContent + delta,
-                        isThinkingStreaming = true,
-                    ),
-                )
-            } else {
-                messages + ChatMessage(
+        val messages = _messages.value
+        val index = lastAssistantIndexOf(messages, messageId)
+        if (index >= 0) {
+            val current = messages[index]
+            _messages.replaceByIndex(
+                index,
+                current.copy(
+                    thinkingContent = current.thinkingContent + delta,
+                    isThinkingStreaming = true,
+                ),
+            )
+        } else {
+            _messages.update { currentMessages ->
+                currentMessages + ChatMessage(
                     id = messageId,
                     role = MessageRole.ASSISTANT,
                     content = "",

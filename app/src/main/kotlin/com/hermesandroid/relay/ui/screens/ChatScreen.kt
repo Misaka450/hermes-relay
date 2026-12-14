@@ -97,6 +97,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
@@ -3414,9 +3415,12 @@ fun ChatScreen(
                 // Snapshot of supported client context and separately reported
                 // server configuration, not a delivery receipt.
                 InjectedContextSheet(
-                    context = remember(showContextSheet) {
-                        chatViewModel.previewInjectedContext()
-                    },
+                    context = produceState(
+                        initialValue = chatViewModel.localInjectedContextPreview(),
+                        key1 = showContextSheet,
+                    ) {
+                        value = chatViewModel.fetchInjectedContextPreview()
+                    }.value,
                     onDismiss = { showContextSheet = false },
                 )
             }

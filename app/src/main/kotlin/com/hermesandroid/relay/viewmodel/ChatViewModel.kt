@@ -5576,28 +5576,40 @@ class ChatViewModel : ViewModel() {
         // the previous connection's tail.
         toolHistoryJob?.cancel()
         toolHistoryJob = viewModelScope.launch {
+            var previousToolFingerprint: Long? = null
             chatHandler.messages.collect { msgs ->
-                val events = msgs
-                    .asSequence()
-                    .flatMap { msg -> msg.toolCalls.asSequence() }
-                    .map { tc ->
-                        ToolCallEvent(
-                            id = tc.id ?: "${tc.name}-${tc.startedAt}",
-                            name = tc.name,
-                            startedAtMs = tc.startedAt,
-                            completedAtMs = tc.completedAt,
-                            isComplete = tc.isComplete,
-                            success = tc.success,
-                            resultSummary = tc.result,
-                            errorSummary = tc.error,
-                        )
+                var fingerprint = msgs.size.toLong()
+                for (message in msgs) {
+                    fingerprint = fingerprint * 31 + message.toolCalls.size
+                    for (call in message.toolCalls) {
+                        // ToolCall is an immutable data class, so its value hash
+                        // covers every field used by the history projection.
+                        fingerprint = fingerprint * 31 + call.hashCode()
                     }
-                    .toList()
-                    // Newest-first ordering for the UI — tool calls are
-                    // rare enough that re-sorting on every update is cheap.
-                    .sortedByDescending { it.completedAtMs ?: it.startedAtMs }
-                    .take(TOOL_CALL_HISTORY_LIMIT)
-                _toolCallHistory.value = events
+                }
+                if (fingerprint != previousToolFingerprint) {
+                    previousToolFingerprint = fingerprint
+                    val events = msgs
+                        .asSequence()
+                        .flatMap { msg -> msg.toolCalls.asSequence() }
+                        .map { tc ->
+                            ToolCallEvent(
+                                id = tc.id ?: "${tc.name}-${tc.startedAt}",
+                                name = tc.name,
+                                startedAtMs = tc.startedAt,
+                                completedAtMs = tc.completedAt,
+                                isComplete = tc.isComplete,
+                                success = tc.success,
+                                resultSummary = tc.result,
+                                errorSummary = tc.error,
+                            )
+                        }
+                        .toList()
+                        // Newest-first ordering for the UI.
+                        .sortedByDescending { it.completedAtMs ?: it.startedAtMs }
+                        .take(TOOL_CALL_HISTORY_LIMIT)
+                    _toolCallHistory.value = events
+                }
                 scheduleCheckpointWrite()
             }
         }
@@ -11256,6 +11268,30 @@ class ChatViewModel : ViewModel() {
         return composeInjectedContext(
             interfaceContextPrompt = null,
             selectedProfile = profile,
+            useIsolatedProfileApi = isolatedProfileApiProvider(),
+            relayServerBlocks = relayBlocks,
+        )
+    }
+
+    fun localInjectedContextPreview(): InjectedContext = composeInjectedContext(
+        interfaceContextPrompt = null,
+        selectedProfile = selectedProfileProvider(),
+        useIsolatedProfileApi = isolatedProfileApiProvider(),
+        relayServerBlocks = emptyList(),
+    )
+
+    suspend fun fetchInjectedContextPreview(): InjectedContext {
+        val relayBlocks = runCatching {
+            relayHttpClient
+                ?.fetchInjectedContext()
+                ?.getOrNull()
+                ?.blocks
+                ?.map { it.name to it.text }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+        return composeInjectedContext(
+            interfaceContextPrompt = null,
+            selectedProfile = selectedProfileProvider(),
             useIsolatedProfileApi = isolatedProfileApiProvider(),
             relayServerBlocks = relayBlocks,
         )

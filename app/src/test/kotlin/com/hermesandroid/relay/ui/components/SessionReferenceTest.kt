@@ -5,6 +5,11 @@ import org.junit.Test
 
 class SessionReferenceTest {
     @Test
+    fun `text without a session reference returns empty`() {
+        assertEquals(emptyList<SessionReference>(), parseSessionReferences("ordinary message text"))
+    }
+
+    @Test
     fun `references outside code are bounded and parsed`() {
         val text = """
             Open @session:research/20260811_abc123.

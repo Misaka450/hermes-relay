@@ -190,7 +190,11 @@ fun MessageBubble(
 ) {
     val isUser = message.role == MessageRole.USER
     val isSystem = message.role == MessageRole.SYSTEM
-    val sessionReferences = remember(message.content) { parseSessionReferences(message.content) }
+    val sessionReferences = if (onSessionReference != null) {
+        remember(message.content) { parseSessionReferences(message.content) }
+    } else {
+        emptyList()
+    }
 
     // Phone/voice-origin action bubble marker.
     //
