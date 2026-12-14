@@ -773,7 +773,10 @@ private fun VideoBody(attachment: Attachment) {
         player.addListener(listener)
         onDispose { player.removeListener(listener) }
     }
-    LaunchedEffect(player) {
+    // Poll at 250ms only while playing; when paused, park until play state
+    // changes instead of recomposing the viewer 4x/second for nothing.
+    LaunchedEffect(player, isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
         while (true) {
             position = player.currentPosition.coerceAtLeast(0L)
             savedPosition = position
@@ -875,7 +878,9 @@ private fun AudioBody(attachment: Attachment) {
         player.addListener(listener)
         onDispose { player.removeListener(listener) }
     }
-    LaunchedEffect(player) {
+    // See VideoBody: only poll the position while playing.
+    LaunchedEffect(player, isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
         while (true) {
             position = player.currentPosition.coerceAtLeast(0L)
             duration = player.duration.takeIf { it > 0L } ?: 0L

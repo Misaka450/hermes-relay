@@ -227,6 +227,35 @@ class ChatHandler {
         id == reference || uiKey == reference
 
     /**
+     * Index of the *last* assistant row matching [messageId], or -1.
+     * Streaming deltas target the tail row in practice, so this scans the
+     * tail first and only falls back to a full reverse search otherwise —
+     * the common case is O(1) instead of an O(n) identity scan per token.
+     * Semantics match `indexOfLast { matchesIdentity && role == ASSISTANT }`.
+     */
+    internal fun lastAssistantIndexOf(messages: List<ChatMessage>, messageId: String): Int {
+        val tail = messages.lastOrNull()
+        if (tail != null && tail.role == MessageRole.ASSISTANT &&
+            (tail.id == messageId || tail.uiKey == messageId)
+        ) {
+            return messages.lastIndex
+        }
+        return messages.indexOfLast {
+            it.role == MessageRole.ASSISTANT && (it.id == messageId || it.uiKey == messageId)
+        }
+    }
+
+    /**
+     * Returns a copy of this list with the element at [index] replaced.
+     * `List.map` re-selects every element on each streaming token even
+     * though only the tail row changes; this copies only the list spine.
+     */
+    internal fun <T> List<T>.withReplaced(index: Int, transformed: T): List<T> {
+        if (index !in indices) return this
+        return toMutableList().also { it[index] = transformed }
+    }
+
+    /**
      * Latest gateway `status.update` lifecycle line for the in-flight turn
      * (model fallback, retries, errors). Surfaced as a transient status line
      * above the composer; cleared when the turn completes.
@@ -2295,18 +2324,15 @@ class ChatHandler {
         if (processedDelta.isEmpty()) return
 
         _messages.update { messages ->
-            val existing = messages.findLast {
-                it.matchesIdentity(messageId) && it.role == MessageRole.ASSISTANT
-            }
-
-            if (existing != null) {
-                messages.map { msg ->
-                    if (msg.matchesIdentity(messageId)) {
-                        msg.copy(content = msg.content + processedDelta)
-                    } else {
-                        msg
-                    }
-                }
+            val index = lastAssistantIndexOf(messages, messageId)
+            if (index >= 0) {
+                // Old behavior mapped over *every* row matching the id (both
+                // aliases can appear after an id adoption). With tail-first
+                // lookup we replace only the resolved row; any earlier
+                // duplicate alias rows are settled (not streaming) and the
+                // history reconcile owns them.
+                val current = messages[index]
+                messages.withReplaced(index, current.copy(content = current.content + processedDelta))
             } else {
                 messages + ChatMessage(
                     id = messageId,
@@ -3522,18 +3548,16 @@ class ChatHandler {
     fun onThinkingDelta(messageId: String, delta: String) {
         _isStreaming.value = true
         _messages.update { messages ->
-            val existing = messages.findLast {
-                it.matchesIdentity(messageId) && it.role == MessageRole.ASSISTANT
-            }
-            if (existing != null) {
-                messages.map { msg ->
-                    if (msg.matchesIdentity(messageId)) {
-                        msg.copy(
-                            thinkingContent = msg.thinkingContent + delta,
-                            isThinkingStreaming = true
-                        )
-                    } else msg
-                }
+            val index = lastAssistantIndexOf(messages, messageId)
+            if (index >= 0) {
+                val current = messages[index]
+                messages.withReplaced(
+                    index,
+                    current.copy(
+                        thinkingContent = current.thinkingContent + delta,
+                        isThinkingStreaming = true,
+                    ),
+                )
             } else {
                 messages + ChatMessage(
                     id = messageId,

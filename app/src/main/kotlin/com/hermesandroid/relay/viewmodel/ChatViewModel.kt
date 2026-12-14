@@ -8,6 +8,8 @@ import android.net.NetworkCapabilities
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.hermesandroid.relay.R
+import com.hermesandroid.relay.util.ServerGuardStrings
+import java.util.Locale
 import com.hermesandroid.relay.data.AgentDisplay
 import com.hermesandroid.relay.data.AppAnalytics
 import com.hermesandroid.relay.data.Attachment
@@ -1976,9 +1978,11 @@ class ChatViewModel : ViewModel() {
                             modelOverride = modelOverride,
                             provider = providerOverride,
                             requestValue = requestValue,
-                            message = result.stringValue("confirm_message")
-                                ?: result.stringValue("warning")
-                                ?: "This model requires confirmation.",
+                            message = localizeServerGuard(
+                                result.stringValue("confirm_message")
+                                    ?: result.stringValue("warning")
+                                    ?: (appContext?.getString(R.string.chat_model_confirm_fallback)
+                                        ?: "This model requires confirmation.")),
                             profileContextKey = requestProfileContextKey,
                             sessionId = requestSessionId,
                             previousModel = previousModel,
@@ -2027,6 +2031,13 @@ class ChatViewModel : ViewModel() {
         }
     }
 
+
+    /** Localizes a server-generated model-selection guard message for Chinese locales. */
+    private fun localizeServerGuard(message: String): String {
+        val ctx = appContext ?: return message
+        return ServerGuardStrings.localize(
+            ctx.resources, message, ctx.resources.configuration.locales[0] ?: Locale.getDefault())
+    }
     private fun restoreModelSelection(model: String?, provider: String?) {
         _selectedModelOverride.value = model
         _selectedProviderOverride.value = provider
@@ -2049,7 +2060,9 @@ class ChatViewModel : ViewModel() {
             pending.sessionId != handler.currentSessionId.value
         ) {
             _modelSelectionConfirmation.value = null
-            _transientNotice.tryEmit("The chat changed before the model was confirmed. Choose it again.")
+            _transientNotice.tryEmit(
+                appContext?.getString(R.string.chat_model_confirm_changed)
+                    ?: "The chat changed before the model was confirmed. Choose it again.")
             return
         }
         val selectionRevision = modelSelectionRevision.incrementAndGet()
@@ -2071,9 +2084,9 @@ class ChatViewModel : ViewModel() {
                         _selectedProviderOverride.value = pending.previousProvider
                         transitionReasoningEffortIdentity()
                         _transientNotice.tryEmit(
-                            result.stringValue("confirm_message")
-                                ?: "Hermes did not accept the model confirmation.",
-                        )
+                            localizeServerGuard(
+                                result.stringValue("confirm_message")
+                                    ?: "Hermes did not accept the model confirmation."))
                         refreshActiveAgentName()
                         return@fold
                     }

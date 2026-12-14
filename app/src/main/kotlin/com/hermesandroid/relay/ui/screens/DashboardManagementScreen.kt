@@ -109,6 +109,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hermesandroid.relay.R
+import com.hermesandroid.relay.util.ServerGuardStrings
 import com.hermesandroid.relay.ui.DashboardRefreshBus
 import com.hermesandroid.relay.ui.theme.appearanceRoundedCornerShape
 import com.hermesandroid.relay.data.GatewayProfileAuthChoice
@@ -816,7 +817,11 @@ fun DashboardManagementScreen(
                             target = target,
                             provider = provider,
                             model = model,
-                            warning = root.stringField("warning")
+                            warning = root.stringField("warning")?.let { raw ->
+                                ServerGuardStrings.localize(
+                                    context.resources, raw,
+                                    context.resources.configuration.locales[0] ?: java.util.Locale.getDefault())
+                            }
                                 ?: context.getString(R.string.dashboard_expensive_model_default_warning),
                         )
                     } else {

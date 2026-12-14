@@ -411,17 +411,16 @@ private fun rememberProcessingSpinnerPhase(active: Boolean): Float {
     var phase by remember { mutableStateOf(0f) }
     LaunchedEffect(active) {
         if (!active) return@LaunchedEffect
-        var prevNanos = 0L
+        var prevNanos = withFrameNanos { it }
         while (true) {
-            withFrameNanos { nanos ->
-                if (prevNanos == 0L) {
-                    prevNanos = nanos
-                    return@withFrameNanos
-                }
-                val dtSec = (nanos - prevNanos) / 1_000_000_000f
-                prevNanos = nanos
-                phase = (phase + dtSec * 220f) % 360f
-            }
+            val nanos = withFrameNanos { it }
+            val dtSec = (nanos - prevNanos).coerceAtLeast(0L) / 1_000_000_000f
+            prevNanos = nanos
+            phase = (phase + dtSec * 220f) % 360f
+            // ~30fps is imperceptible for a rotating spinner and avoids
+            // pinning the window at the panel refresh rate (matches the
+            // [rememberAmbientPhase] rationale).
+            kotlinx.coroutines.delay(33L)
         }
     }
     return phase

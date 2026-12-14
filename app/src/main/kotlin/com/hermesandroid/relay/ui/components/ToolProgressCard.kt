@@ -128,7 +128,11 @@ fun ToolProgressCard(
     }
 
     val toolIcon = toolIcon(toolCall.name)
-    val detachedDispatch = isDetachedDelegationDispatch(toolCall)
+    // JSON-parsing on every recomposition (streaming updates recompose the
+    // whole transcript) made long sessions stutter; memoize on the inputs.
+    val detachedDispatch = remember(toolCall.name, toolCall.isComplete, toolCall.success, toolCall.result) {
+        isDetachedDelegationDispatch(toolCall)
+    }
     val statusText = when {
         detachedDispatch -> stringResource(R.string.tool_progress_status_dispatched)
         toolCall.isComplete && toolCall.success == true -> stringResource(R.string.tool_progress_status_completed)
