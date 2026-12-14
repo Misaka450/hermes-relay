@@ -97,6 +97,20 @@ PR; never resolve those cases by choosing a side automatically.
   preset already running for the same SHA. Full local verification remains
   available through `scripts/dev.bat prepush` (or `./scripts/dev.sh prepush`)
   when explicitly wanted or when cloud execution is unavailable.
+
+  **Applies to the fork (`Misaka450/hermes-relay`): compile/verify via GitHub
+  Actions by default — do not retry local builds first.** This host is
+  aarch64/ARM; the default `aapt2` in the Gradle cache is x86-64 and fails
+  with `libdl.so.2: cannot open shared object file`. The local workaround
+  (`-Pandroid.aapt2FromMavenOverride=/root/aapt2wrap/aapt2`, a qemu wrapper)
+  is fallback-only. Normal path: commit, push, then dispatch/observe
+  `Fork Sideload Release` (`.github/workflows/fork-sideload.yml`, arm64-only
+  sideload release APK) and `CI — Android` (`ci-android.yml`, lint + focused
+  unit tests + release smoke on `ubuntu-latest`). If Actions returns
+  `422 Actions has been disabled for this repository` despite
+  `actions/permissions` showing `enabled:true`, that is a GitHub-side
+  account/billing gate — report it to the maintainer instead of looping on
+  local retries.
   Physical-device checks and APK installation remain separately owned local
   evidence.
 - **Plugin (Python 3.11+):** aiohttp + asyncio (no threading), type hints
