@@ -11,6 +11,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.MutatePriority
 import com.hermesandroid.relay.ui.theme.LocalBrand
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -69,7 +71,6 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -79,6 +80,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -4176,7 +4178,7 @@ fun ChatScreen(
                         exit = fadeOut() + slideOutVertically { it },
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(16.dp)
+                            .padding(end = 16.dp, bottom = 24.dp)
                             .zIndex(8f)
                     ) {
                         Box(
@@ -4193,49 +4195,61 @@ fun ChatScreen(
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
-                        SmallFloatingActionButton(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .semantics {
-                                    contentDescription = if (unreadMessageCount > 0) {
-                                        "Scroll to bottom, $unreadMessageCount unread " +
-                                            if (unreadMessageCount == 1) "message" else "messages"
-                                    } else {
-                                        "Scroll to bottom"
-                                    }
-                                },
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                scope.launch {
-                                    // Match the auto-scroll fix: aim at the
-                                    // BOTTOM of the conversation, wait for
-                                    // LazyColumn layout, and retry through
-                                    // late markdown/code-block measurement.
-                                    scrollConversationToBottom(animated = true)
-                                }
-                            },
-                            containerColor = MaterialTheme.colorScheme.primaryContainer
-                        ) {
-                            BadgedBox(
-                                badge = {
-                                    if (unreadMessageCount > 0) {
-                                        Badge(
-                                            modifier = Modifier.clearAndSetSemantics { },
-                                        ) {
-                                            Text(
-                                                if (unreadMessageCount > 99) "99+"
-                                                else unreadMessageCount.toString(),
-                                            )
-                                        }
-                                    }
-                                },
+                            Box(
+                                modifier = Modifier.size(48.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Icon(
-                                    Icons.Filled.KeyboardArrowDown,
-                                    contentDescription = null,
-                                )
+                                SmallFloatingActionButton(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .border(
+                                            width = 1.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant,
+                                            shape = CircleShape,
+                                        )
+                                        .semantics {
+                                            contentDescription = if (unreadMessageCount > 0) {
+                                                "Scroll to bottom, $unreadMessageCount unread " +
+                                                    if (unreadMessageCount == 1) "message" else "messages"
+                                            } else {
+                                                "Scroll to bottom"
+                                            }
+                                        },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        scope.launch {
+                                            // Match the auto-scroll fix: aim at the
+                                            // BOTTOM of the conversation, wait for
+                                            // LazyColumn layout, and retry through
+                                            // late markdown/code-block measurement.
+                                            scrollConversationToBottom(animated = true)
+                                        }
+                                    },
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                    elevation = FloatingActionButtonDefaults.elevation(
+                                        defaultElevation = 6.dp,
+                                    ),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.KeyboardArrowDown,
+                                        contentDescription = null,
+                                    )
+                                }
+                                if (unreadMessageCount > 0) {
+                                    Badge(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = 4.dp, y = (-4).dp)
+                                            .clearAndSetSemantics { },
+                                    ) {
+                                        Text(
+                                            if (unreadMessageCount > 99) "99+"
+                                            else unreadMessageCount.toString(),
+                                        )
+                                    }
+                                }
                             }
-                        }
                         }
                     }
 
