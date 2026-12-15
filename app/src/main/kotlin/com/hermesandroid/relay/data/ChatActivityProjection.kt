@@ -7,16 +7,23 @@ internal fun projectChatActivityReceipts(
     scopeKey: String?,
     sessionId: String?,
 ): List<ChatMessage> {
+    var filtered = false
     val originals = messages.filterNot {
-        it.clientOnly && it.id.startsWith("activity:") && it.activityRecord != null
-    }
+        (it.clientOnly && it.id.startsWith("activity:") && it.activityRecord != null)
+            .also { removed -> filtered = filtered || removed }
+    }.let { if (filtered) it else messages }
     if (scopeKey.isNullOrBlank() || sessionId.isNullOrBlank()) {
-        return originals.map { it.copy(activityRecord = null) }
+        var changed = false
+        val cleared = originals.map { message ->
+            if (message.activityRecord == null) message else message.copy(activityRecord = null).also { changed = true }
+        }
+        return if (changed) cleared else originals
     }
     val owned = records.filter { it.scopeKey == scopeKey && it.sessionId == sessionId }
         .sortedByDescending { it.updatedAt }
         .distinctBy { it.id }
     val represented = mutableSetOf<String>()
+    var canonicalChanged = false
     val canonical = originals.map { message ->
         val process = message.hermesProcessNotificationOrNull()
         val delegation = message.activitySourceId?.takeIf { it.startsWith("delegation:") }
@@ -24,7 +31,7 @@ internal fun projectChatActivityReceipts(
         val kind = when {
             message.activitySourceId != null -> ChatActivityKind.SUBAGENTS
             process != null -> ChatActivityKind.PROCESS
-            else -> return@map message.copy(activityRecord = null)
+            else -> return@map if (message.activityRecord == null) message else message.copy(activityRecord = null).also { canonicalChanged = true }
         }
         val sourceId = delegation ?: process?.processId
         val processTerminal = process?.let { notice ->
@@ -68,7 +75,8 @@ internal fun projectChatActivityReceipts(
                 exitCode = processTerminal?.second,
             )
         // Aggregate completion metadata never rewrites captured child phases.
-        message.copy(activityRecord = record)
+        if (message.activityRecord == record) message
+        else message.copy(activityRecord = record).also { canonicalChanged = true }
     }
     val pending = owned.filter { it.phase != ChatActivityPhase.RUNNING && it.id !in represented }
         .sortedWith(compareBy<ChatActivityRecord> { it.updatedAt }.thenBy { it.id })
@@ -84,6 +92,7 @@ internal fun projectChatActivityReceipts(
         }
     // Stable merge: history order is authoritative even if server timestamps
     // regress. Only insert local receipts; never sort canonical messages.
+    if (pending.isEmpty()) return if (canonicalChanged) canonical else originals
     var next = 0
     return buildList {
         canonical.forEach { message ->

@@ -41,6 +41,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -330,18 +331,20 @@ fun TerminalScreen(
             // global font size preference.
             for (tab in tabs) {
                 val isActive = tab.tabId == activeTabId
-                TerminalWebView(
-                    viewModel = terminalViewModel,
-                    tabId = tab.tabId,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .zIndex(if (isActive) 1f else 0f)
-                        .alpha(if (isActive) 1f else 0f),
-                    fontScale = connectionViewModel.fontScale,
-                    onWebViewReady = { wv ->
-                        webViewByTab[tab.tabId] = wv
-                    },
-                )
+                key(tab.tabId) {
+                    TerminalWebView(
+                        viewModel = terminalViewModel,
+                        tabId = tab.tabId,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(if (isActive) 1f else 0f)
+                            .alpha(if (isActive) 1f else 0f),
+                        fontScale = connectionViewModel.fontScale,
+                        onWebViewReady = { wv ->
+                            webViewByTab[tab.tabId] = wv
+                        },
+                    )
+                }
             }
 
             // Overlay priority (highest first):

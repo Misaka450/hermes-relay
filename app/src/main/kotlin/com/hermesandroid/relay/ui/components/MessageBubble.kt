@@ -89,6 +89,7 @@ import com.hermesandroid.relay.data.parseChatQuotedPrompt
 import com.hermesandroid.relay.ui.components.pet.petObstacleSurface
 import com.hermesandroid.relay.ui.components.pet.petPerchSurface
 import com.hermesandroid.relay.ui.components.pet.petVisitTargetSurface
+import com.hermesandroid.relay.ui.components.avatar.LocalFloatingPet
 import com.hermesandroid.relay.ui.theme.leftEdgeGlow
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -188,6 +189,7 @@ fun MessageBubble(
     petPerchKey: String? = null,
     animationEnabled: Boolean = true,
 ) {
+    val petAvoidanceEnabled = LocalFloatingPet.current != null
     val isUser = message.role == MessageRole.USER
     val isSystem = message.role == MessageRole.SYSTEM
     val sessionReferences = if (onSessionReference != null) {
@@ -341,10 +343,10 @@ fun MessageBubble(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .padding(bottom = 3.dp, start = 4.dp)
-                    .petObstacleSurface(
+                    .then(if (petAvoidanceEnabled) Modifier.petObstacleSurface(
                         key = "$CHAT_PET_IDENTITY_OBSTACLE_PREFIX${message.uiKey}",
                         routes = setOf("chat"),
-                    ),
+                    ) else Modifier),
             ) {
                 Surface(
                     // Decorative: the adjacent visible agent name already owns
@@ -398,7 +400,7 @@ fun MessageBubble(
                 isStreaming = message.isThinkingStreaming,
                 timestamp = message.timestamp,
                 stateKey = "chat-thinking:${message.uiKey}",
-                petObstacleKey = "chat-thinking:${message.uiKey}",
+                petObstacleKey = if (petAvoidanceEnabled) "chat-thinking:${message.uiKey}" else null,
                 modifier = Modifier
                     .widthIn(max = maxBubbleWidth)
                     .padding(bottom = 4.dp)
@@ -415,7 +417,7 @@ fun MessageBubble(
                     },
                     isStreaming = false,
                     stateKey = "chat-thinking:${message.uiKey}:advisor:${reference.index}",
-                    petObstacleKey = "chat-thinking:${message.uiKey}:advisor:${reference.index}",
+                    petObstacleKey = if (petAvoidanceEnabled) "chat-thinking:${message.uiKey}:advisor:${reference.index}" else null,
                     headerText = buildString {
                         append(stringResource(R.string.bubble_advisor_prefix))
                         append(reference.index)
@@ -643,7 +645,7 @@ fun MessageBubble(
                 )
                 .semantics { contentDescription = a11yDescription }
                 .then(
-                    if (petVisitTargetKey != null) {
+                    if (petAvoidanceEnabled && petVisitTargetKey != null) {
                         Modifier.petVisitTargetSurface(
                             key = petVisitTargetKey,
                             routes = setOf("chat"),
@@ -653,7 +655,7 @@ fun MessageBubble(
                     }
                 )
                 .then(
-                    if (petPerchKey != null) {
+                    if (petAvoidanceEnabled && petPerchKey != null) {
                         Modifier.petPerchSurface(
                             key = petPerchKey,
                             routes = setOf("chat"),

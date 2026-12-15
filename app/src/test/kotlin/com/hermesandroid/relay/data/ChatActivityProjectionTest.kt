@@ -34,6 +34,29 @@ class ChatActivityProjectionTest {
         projectChatActivityReceipts(messages, records, "connection::profile", "session")
 
     @Test
+    fun `unchanged projection reuses list and message instances`() {
+        val rows = listOf(message("one"), message("two"))
+        val projected = project(rows, emptyList())
+        assertTrue(projected === rows)
+        assertTrue(project(projected, emptyList()) === projected)
+        assertTrue(projectChatActivityReceipts(rows, emptyList(), null, "session") === rows)
+    }
+
+    @Test
+    fun `partial projection copies only changed rows and reuses unchanged instances`() {
+        val plain = message("plain")
+        val done = completion()
+        val records = listOf(record())
+        val projected = project(listOf(plain, done), records)
+        assertEquals(2, projected.size)
+        assertTrue(projected[0] === plain)
+        assertTrue(projected[1] !== done)
+        assertEquals("record", projected[1].activityRecord?.id)
+        // Re-projecting the already-projected list reuses the exact list ref.
+        assertTrue(project(projected, records) === projected)
+    }
+
+    @Test
     fun `canonical completion preserves identity and original payload`() {
         val row = completion().copy(uiKey = "live-key", rowId = 77)
         val result = project(listOf(row), listOf(record())).single()

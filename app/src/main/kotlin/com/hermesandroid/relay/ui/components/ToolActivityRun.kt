@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import com.hermesandroid.relay.R
 import com.hermesandroid.relay.data.ToolCall
 import com.hermesandroid.relay.data.isImageGenerationToolName
+import com.hermesandroid.relay.ui.components.avatar.LocalFloatingPet
 import com.hermesandroid.relay.ui.components.pet.petObstacleSurface
 
 private val TOOL_ACTIVITY_PET_ROUTES = setOf("chat")
@@ -165,7 +166,7 @@ fun ToolActivityRun(
     Column(
         modifier = modifier
             .then(
-                if (petObstacleKey != null) {
+                if (petObstacleKey != null && LocalFloatingPet.current != null) {
                     Modifier.petObstacleSurface(petObstacleKey, TOOL_ACTIVITY_PET_ROUTES)
                 } else {
                     Modifier

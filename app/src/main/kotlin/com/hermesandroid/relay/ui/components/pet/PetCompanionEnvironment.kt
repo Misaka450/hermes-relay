@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import com.hermesandroid.relay.ui.components.SphereState
 import com.hermesandroid.relay.ui.components.avatar.AvatarRenderState
+import com.hermesandroid.relay.ui.components.avatar.LocalFloatingPet
 
 /** Live agent/render state published by the currently visible app surface. */
 data class PetCompanionActivity(
@@ -205,8 +206,9 @@ class PetSafeAreaRegistry {
     }
 
     internal fun updatePerch(key: String, bounds: Rect, routeScope: PetRouteScope) {
-        walkRegions[key] = bounds
-        perchRegions[key] = PetMeasuredPerch(key, bounds.toPetObstacle(), routeScope)
+        if (walkRegions[key] != bounds) walkRegions[key] = bounds
+        val perch = PetMeasuredPerch(key, bounds.toPetObstacle(), routeScope)
+        if (perchRegions[key] != perch) perchRegions[key] = perch
     }
 
     internal fun removeWalkRegion(key: String) {
@@ -214,24 +216,26 @@ class PetSafeAreaRegistry {
     }
 
     internal fun removePerch(key: String) {
-        walkRegions.remove(key)
-        perchRegions.remove(key)
+        if (walkRegions.containsKey(key)) walkRegions.remove(key)
+        if (perchRegions.containsKey(key)) perchRegions.remove(key)
     }
 
     internal fun updateObstacle(key: String, bounds: Rect, routeScope: PetRouteScope) {
-        obstacleRegions[key] = PetMeasuredObstacle(key, bounds.toPetObstacle(), routeScope)
+        val obstacle = PetMeasuredObstacle(key, bounds.toPetObstacle(), routeScope)
+        if (obstacleRegions[key] != obstacle) obstacleRegions[key] = obstacle
     }
 
     internal fun removeObstacle(key: String) {
-        obstacleRegions.remove(key)
+        if (obstacleRegions.containsKey(key)) obstacleRegions.remove(key)
     }
 
     internal fun updateVisitTarget(key: String, bounds: Rect, routeScope: PetRouteScope) {
-        visitTargetRegions[key] = PetMeasuredVisitTarget(key, bounds.toPetObstacle(), routeScope)
+        val target = PetMeasuredVisitTarget(key, bounds.toPetObstacle(), routeScope)
+        if (visitTargetRegions[key] != target) visitTargetRegions[key] = target
     }
 
     internal fun removeVisitTarget(key: String) {
-        visitTargetRegions.remove(key)
+        if (visitTargetRegions.containsKey(key)) visitTargetRegions.remove(key)
     }
 
     /** Immutable, deterministic view containing only surfaces valid for [route]. */
@@ -259,6 +263,7 @@ private fun Modifier.measuredPetSurface(
     update: PetSafeAreaRegistry.(String, Rect, PetRouteScope) -> Unit,
     remove: PetSafeAreaRegistry.(String) -> Unit,
 ): Modifier = composed {
+    if (LocalFloatingPet.current == null) return@composed Modifier
     require(key.isNotBlank()) { "Pet surface key must not be blank." }
     val registry = LocalPetSafeAreaRegistry.current
     val routeScope = routes.toPetRouteScope()

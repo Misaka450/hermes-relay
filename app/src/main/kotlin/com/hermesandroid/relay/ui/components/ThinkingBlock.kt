@@ -36,6 +36,7 @@ import com.hermesandroid.relay.R
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.hermesandroid.relay.ui.components.avatar.LocalFloatingPet
 import com.hermesandroid.relay.ui.components.pet.petObstacleSurface
 
 private val THINKING_BLOCK_PET_ROUTES = setOf("chat")
@@ -87,7 +88,7 @@ fun ThinkingBlock(
     Column(
         modifier = modifier
             .then(
-                if (petObstacleKey != null) {
+                if (petObstacleKey != null && LocalFloatingPet.current != null) {
                     Modifier.petObstacleSurface(
                         key = petObstacleKey,
                         routes = THINKING_BLOCK_PET_ROUTES,

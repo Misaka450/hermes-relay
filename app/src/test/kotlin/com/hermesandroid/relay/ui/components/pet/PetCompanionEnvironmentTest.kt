@@ -1,5 +1,6 @@
 package com.hermesandroid.relay.ui.components.pet
 
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.geometry.Rect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -273,5 +274,34 @@ class PetCompanionEnvironmentTest {
 
         registry.removeWalkRegion("composer")
         assertTrue(registry.snapshot("chat").perches.isEmpty())
+    }
+
+    @Test
+    fun `unchanged rect updates do not write snapshot state`() {
+        val registry = PetSafeAreaRegistry()
+        val bounds = Rect(10f, 20f, 110f, 80f)
+        val scope = PetRouteScope(setOf("chat"))
+        registry.updatePerch("p", bounds, scope)
+        registry.updateObstacle("o", bounds, scope)
+        registry.updateVisitTarget("v", bounds, scope)
+        Snapshot.sendApplyNotifications()
+
+        var writes = 0
+        val handle = Snapshot.registerApplyObserver { changed, _ ->
+            writes += changed.size
+        }
+        try {
+            registry.updatePerch("p", Rect(10f, 20f, 110f, 80f), scope)
+            registry.updateObstacle("o", Rect(10f, 20f, 110f, 80f), scope)
+            registry.updateVisitTarget("v", Rect(10f, 20f, 110f, 80f), scope)
+            Snapshot.sendApplyNotifications()
+            assertEquals(0, writes)
+
+            registry.updatePerch("p", Rect(10f, 24f, 110f, 84f), scope)
+            Snapshot.sendApplyNotifications()
+            assertTrue(writes > 0)
+        } finally {
+            handle.dispose()
+        }
     }
 }

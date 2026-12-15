@@ -149,6 +149,7 @@ import com.hermesandroid.relay.data.displayLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.hermesandroid.relay.util.HumanError
@@ -1207,67 +1208,8 @@ fun RelayApp() {
     val animationEnabled by connectionViewModel.animationEnabled.collectAsState()
     val petCompanionCoordinator = remember { PetCompanionCoordinator() }
     val petSafeAreaRegistry = remember { PetSafeAreaRegistry() }
-    // Turn activity belongs to the app, not the Chat destination. Keeping the
-    // authoritative flows here lets the companion remain thinking/working when
-    // the user opens Settings or Manage during an in-flight response.
-    val petMessages by chatViewModel.messages.collectAsState()
-    val petIsStreaming by chatViewModel.isStreaming.collectAsState()
-    val petError by chatViewModel.error.collectAsState()
-    val rawPetState = when {
-        petError != null -> SphereState.Error
-        petIsStreaming && petMessages.lastOrNull()?.isThinkingStreaming == true -> SphereState.Thinking
-        petIsStreaming -> SphereState.Streaming
-        else -> SphereState.Idle
-    }
-    var appPetState by remember(chatViewModel) { mutableStateOf(SphereState.Idle) }
-    LaunchedEffect(rawPetState) {
-        if (appPetState == SphereState.Thinking && rawPetState == SphereState.Streaming) {
-            delay(1_500L)
-        }
-        appPetState = rawPetState
-    }
-    val appPetIntensity by animateFloatAsState(
-        targetValue = if (petIsStreaming) 0.7f else 0f,
-        animationSpec = tween(if (petIsStreaming) 1_000 else 2_000),
-        label = "app-pet-intensity",
-    )
-    val appPetHasActiveTools = petMessages.lastOrNull()?.toolCalls?.any { !it.isComplete } == true
-    val appPetToolBurst by animateFloatAsState(
-        targetValue = if (appPetHasActiveTools) 1f else 0f,
-        animationSpec = tween(if (appPetHasActiveTools) 200 else 1_200),
-        label = "app-pet-tool-burst",
-    )
-    LaunchedEffect(appPetState, appPetIntensity, appPetToolBurst) {
-        petCompanionCoordinator.publishRenderState(
-            AvatarRenderState(
-                state = appPetState,
-                intensity = appPetIntensity,
-                toolCallBurst = appPetToolBurst,
-            ),
-        )
-    }
-    val completedPetVisitUiKey = remember(petMessages) {
-        newestPetVisitTargetUiKey(petMessages)
-    }
-    val petVisitCompletionSettled = remember(petMessages) {
-        newestPetAssistantIsSettled(petMessages)
-    }
-    // Arm on stream start and emit exactly once on its falling edge. Message
-    // deltas never create requests; the stable uiKey survives ID reconciliation.
-    LaunchedEffect(
-        petIsStreaming,
-        completedPetVisitUiKey,
-        petVisitCompletionSettled,
-        petBehaviorPreferences,
-        petCompanionCoordinator,
-    ) {
-        petCompanionCoordinator.observeChatStream(
-            isStreaming = petIsStreaming,
-            assistantUiKey = completedPetVisitUiKey,
-            completionSettled = petVisitCompletionSettled,
-            nowElapsedMs = SystemClock.elapsedRealtime(),
-            responseVisitDelayMs = petBehaviorPreferences.temperament.pacing.responseVisitDelayMs,
-        )
+    if (activeFloatingPet != null) {
+        PetChatActivityBridge(chatViewModel, petCompanionCoordinator, petBehaviorPreferences)
     }
     val backgroundVisualizationEnabled by
         connectionViewModel.backgroundVisualizationEnabled.collectAsState()
@@ -1538,7 +1480,12 @@ fun RelayApp() {
         // Voice mode is a full-screen modality — while it's active we hide the
         // bottom navigation bar so the voice overlay can own the entire screen
         // without the Chat/Terminal/Bridge/Settings tabs peeking through below.
-        val voiceUiState by voiceViewModel.uiState.collectAsState()
+        val voiceModeFlow = remember(voiceViewModel) {
+            voiceViewModel.uiState
+                .map { it.voiceMode }
+                .distinctUntilChanged()
+        }
+        val voiceMode by voiceModeFlow.collectAsState(initial = voiceViewModel.uiState.value.voiceMode)
         val wakeActivation by
             com.hermesandroid.relay.wake.WakeWordActivationCoordinator.pending.collectAsState()
         val appIsForeground by
@@ -1819,7 +1766,7 @@ fun RelayApp() {
         val showStartupSphere =
             !suppressGlobalChrome &&
                 !startupGateReleased &&
-                !voiceUiState.voiceMode &&
+                !voiceMode &&
                 // Demo mode skips the startup connect-narration sphere entirely
                 // — there's no server to contact, so the canned chat shows
                 // immediately.
@@ -1941,17 +1888,17 @@ fun RelayApp() {
             timedScreenControlActive &&
             !suppressGlobalChrome &&
             !showStartupSphere &&
-            !voiceUiState.voiceMode
+            !voiceMode
         val showCandidateBanner = CandidateBuild.isCandidate &&
-            !voiceUiState.voiceMode &&
+            !voiceMode &&
             !showStartupSphere
         // Persistent Demo-mode strip — visible on every demo surface so the
         // user always knows the chat is sample data with no live server, and
         // can exit into the real Connect flow with one tap.
-        val showDemoBanner = isDemoMode && !voiceUiState.voiceMode
+        val showDemoBanner = isDemoMode && !voiceMode
         val hostResourcePressure by connectionViewModel.hostResourcePressure.collectAsState()
         val showHostResourcePressure = hostResourcePressure.needsAttention &&
-            !isDemoMode && !voiceUiState.voiceMode && !showStartupSphere
+            !isDemoMode && !voiceMode && !showStartupSphere
         val hostResourcePressureText = buildList {
             if (hostResourcePressure.lastBootSuspectedOom) {
                 add(stringResource(R.string.host_resource_recent_oom))
@@ -1996,7 +1943,7 @@ fun RelayApp() {
         // few seconds and then clear with no "Connected" toast).
         val connectionReconnecting =
             appChatRuntimeStatus is ChatRuntimeStatus.Connecting && !postResumeQuiet &&
-                !suppressGlobalChrome && !showStartupSphere && !voiceUiState.voiceMode
+                !suppressGlobalChrome && !showStartupSphere && !voiceMode
         // === END v0.4.1 polish ===
 
         // Multi-connection switcher has moved into the AgentInfoSheet's
@@ -2160,7 +2107,7 @@ fun RelayApp() {
                     !showStartupSphere &&
                     (!supervisedPolicy.enabled ||
                         supervisedPolicy.visibility.resolved().showTechnicalRoute) &&
-                    shouldShowConnectionFooter(voiceUiState.voiceMode, voicePresentationMode)
+                    shouldShowConnectionFooter(voiceMode, voicePresentationMode)
                 ) {
                     val footerRoute = resolveFooterRouteCandidate(
                         runtimeStatus = appChatRuntimeStatus,
@@ -3854,58 +3801,38 @@ fun RelayApp() {
         // The host's empty full-screen area has no pointer input, so only the
         // The scaled pet target intercepts touches.
         val petSurfaceOwner = petSurfaceOwnerForRoute(currentRoute)
-        val petActivity = petCompanionCoordinator.activityFor(petSurfaceOwner)
-        val showFloatingPet = activeFloatingPet != null &&
-            shouldShowPetInSupervisedMode(supervisedPolicy, parentAccessForCurrentRoute) &&
-            floatingPetAllowedOnRoute(currentRoute) &&
-            !petActivity.hidden &&
-            !suppressGlobalChrome &&
-            !showStartupSphere &&
-            !voiceUiState.voiceMode
-        if (showFloatingPet) {
-            val roamingRoute = petSurfaceOwner
-            FloatingPetCompanion(
-                pet = requireNotNull(activeFloatingPet),
-                state = petActivity.renderState,
-                placement = petPlacement,
-                roamingEnabled = petRoamingEnabled,
-                behaviorPreferences = petBehaviorPreferences,
-                debugTerrainOverlay = petTerrainOverlayEnabled,
-                sizeScale = petBehaviorPreferences.sizeScale,
-                // Surface scrolling suspends autonomous movement without
-                // visually muting the companion. The keyboard only selects
-                // the compact footprint; typing keeps the pet animated and
-                // interactive on the remaining safe terrain.
-                // A scroll is a temporary movement pause, not a route change.
-                // Keeping route support stable prevents the overlay from
-                // re-docking to its persisted edge position mid-scroll.
-                roamingAllowed = roamingRoute != null,
-                surfaceScrolling = petActivity.scrolling,
-                compact = shouldCompactFloatingPet(
-                    imeVisible = isKeyboardVisible,
-                    screenHeightDp = LocalConfiguration.current.screenHeightDp,
-                ),
-                animationEnabled = animationEnabled,
-                appForeground = appIsForeground,
-                interactive = !supervisedAppearanceLocked,
-                route = roamingRoute,
-                visitRequest = petCompanionCoordinator.pendingVisitRequest,
-                onVisitRequestConsumed = petCompanionCoordinator::clearVisitRequest,
-                onPlacementChanged = connectionViewModel::setPetPlacement,
-                onRoamingEnabledChanged = connectionViewModel::setPetRoamingEnabled,
-                onResetPlacement = connectionViewModel::resetPetPlacement,
-                onHide = { connectionViewModel.setFloatingPet(null) },
-                onOpenAppearance = {
-                    navController.navigate(Screen.AppearanceSettings.route) { launchSingleTop = true }
-                },
-                onMenuExpandedChanged = { floatingPetMenuExpanded = it },
-                onExitTerrainDebug = {
-                    petTerrainOverlayScope.launch {
-                        FeatureFlags.setPetTerrainOverlayEnabled(sphereContext, false)
-                    }
-                },
-            )
-        }
+        FloatingPetOverlayHost(
+            pet = activeFloatingPet,
+            surfaceOwner = petSurfaceOwner,
+            enabled =
+                shouldShowPetInSupervisedMode(supervisedPolicy, parentAccessForCurrentRoute) &&
+                    floatingPetAllowedOnRoute(currentRoute) &&
+                    !suppressGlobalChrome &&
+                    !showStartupSphere &&
+                    !voiceMode,
+            coordinator = petCompanionCoordinator,
+            placement = petPlacement,
+            roamingEnabled = petRoamingEnabled,
+            behaviorPreferences = petBehaviorPreferences,
+            debugTerrainOverlay = petTerrainOverlayEnabled,
+            animationEnabled = animationEnabled,
+            appForeground = appIsForeground,
+            interactive = !supervisedAppearanceLocked,
+            imeVisible = isKeyboardVisible,
+            onPlacementChanged = connectionViewModel::setPetPlacement,
+            onRoamingEnabledChanged = connectionViewModel::setPetRoamingEnabled,
+            onResetPlacement = connectionViewModel::resetPetPlacement,
+            onHide = { connectionViewModel.setFloatingPet(null) },
+            onOpenAppearance = {
+                navController.navigate(Screen.AppearanceSettings.route) { launchSingleTop = true }
+            },
+            onMenuExpandedChanged = { floatingPetMenuExpanded = it },
+            onExitTerrainDebug = {
+                petTerrainOverlayScope.launch {
+                    FeatureFlags.setPetTerrainOverlayEnabled(sphereContext, false)
+                }
+            },
+        )
 
         // Floating overlay toasts (update + connection status). Rendered in the
         // Box, stacked top-down in one status-bar-padded Column so they slide
@@ -3928,7 +3855,7 @@ fun RelayApp() {
             }
             AnimatedVisibility(
                 visible = availableUpdateStatus != null && !suppressGlobalChrome &&
-                    !showStartupSphere && !voiceUiState.voiceMode,
+                    !showStartupSphere && !voiceMode,
                 enter = slideInVertically(tween(220)) { -it } + fadeIn(tween(180)),
                 exit = slideOutVertically(tween(200)) { -it } + fadeOut(tween(160)),
             ) {
@@ -4036,6 +3963,111 @@ fun RelayApp() {
         } // end Box
     }
     } // end CompositionLocalProvider (sphere skin)
+}
+
+@Composable
+private fun FloatingPetOverlayHost(
+    pet: AgentAvatar?,
+    surfaceOwner: String?,
+    enabled: Boolean,
+    coordinator: PetCompanionCoordinator,
+    placement: com.hermesandroid.relay.ui.components.pet.PetPlacement,
+    roamingEnabled: Boolean,
+    behaviorPreferences: com.hermesandroid.relay.data.PetBehaviorPreferences,
+    debugTerrainOverlay: Boolean,
+    animationEnabled: Boolean,
+    appForeground: Boolean,
+    interactive: Boolean,
+    imeVisible: Boolean,
+    onPlacementChanged: (com.hermesandroid.relay.ui.components.pet.PetPlacement) -> Unit,
+    onRoamingEnabledChanged: (Boolean) -> Unit,
+    onResetPlacement: () -> Unit,
+    onHide: () -> Unit,
+    onOpenAppearance: () -> Unit,
+    onMenuExpandedChanged: (Boolean) -> Unit,
+    onExitTerrainDebug: () -> Unit,
+) {
+    if (!enabled || pet == null) return
+    val activity = coordinator.activityFor(surfaceOwner)
+    if (activity.hidden) return
+    FloatingPetCompanion(
+        pet = pet,
+        state = activity.renderState,
+        placement = placement,
+        roamingEnabled = roamingEnabled,
+        behaviorPreferences = behaviorPreferences,
+        debugTerrainOverlay = debugTerrainOverlay,
+        sizeScale = behaviorPreferences.sizeScale,
+        roamingAllowed = surfaceOwner != null,
+        surfaceScrolling = activity.scrolling,
+        compact = shouldCompactFloatingPet(
+            imeVisible = imeVisible,
+            screenHeightDp = LocalConfiguration.current.screenHeightDp,
+        ),
+        animationEnabled = animationEnabled,
+        appForeground = appForeground,
+        interactive = interactive,
+        route = surfaceOwner,
+        visitRequest = coordinator.pendingVisitRequest,
+        onVisitRequestConsumed = coordinator::clearVisitRequest,
+        onPlacementChanged = onPlacementChanged,
+        onRoamingEnabledChanged = onRoamingEnabledChanged,
+        onResetPlacement = onResetPlacement,
+        onHide = onHide,
+        onOpenAppearance = onOpenAppearance,
+        onMenuExpandedChanged = onMenuExpandedChanged,
+        onExitTerrainDebug = onExitTerrainDebug,
+    )
+}
+
+/** Collects high-frequency chat state only while a floating pet is configured. */
+@Composable
+private fun PetChatActivityBridge(
+    chatViewModel: ChatViewModel,
+    coordinator: PetCompanionCoordinator,
+    behaviorPreferences: com.hermesandroid.relay.data.PetBehaviorPreferences,
+) {
+    val messages by chatViewModel.messages.collectAsState()
+    val isStreaming by chatViewModel.isStreaming.collectAsState()
+    val error by chatViewModel.error.collectAsState()
+    val rawState = when {
+        error != null -> SphereState.Error
+        isStreaming && messages.lastOrNull()?.isThinkingStreaming == true -> SphereState.Thinking
+        isStreaming -> SphereState.Streaming
+        else -> SphereState.Idle
+    }
+    var state by remember(chatViewModel) { mutableStateOf(SphereState.Idle) }
+    LaunchedEffect(rawState) {
+        if (state == SphereState.Thinking && rawState == SphereState.Streaming) delay(1_500L)
+        state = rawState
+    }
+    val intensity by animateFloatAsState(
+        targetValue = if (isStreaming) 0.7f else 0f,
+        animationSpec = tween(if (isStreaming) 1_000 else 2_000),
+        label = "app-pet-intensity",
+    )
+    val hasActiveTools = messages.lastOrNull()?.toolCalls?.any { !it.isComplete } == true
+    val toolBurst by animateFloatAsState(
+        targetValue = if (hasActiveTools) 1f else 0f,
+        animationSpec = tween(if (hasActiveTools) 200 else 1_200),
+        label = "app-pet-tool-burst",
+    )
+    LaunchedEffect(state, intensity, toolBurst) {
+        coordinator.publishRenderState(AvatarRenderState(state, intensity, toolBurst))
+    }
+    val assistantUiKey = remember(messages) { newestPetVisitTargetUiKey(messages) }
+    val completionSettled = remember(messages) { newestPetAssistantIsSettled(messages) }
+    // The stable uiKey survives server ID reconciliation; observe only the
+    // stream edge and settled assistant row to preserve one visit per reply.
+    LaunchedEffect(isStreaming, assistantUiKey, completionSettled, behaviorPreferences, coordinator) {
+        coordinator.observeChatStream(
+            isStreaming = isStreaming,
+            assistantUiKey = assistantUiKey,
+            completionSettled = completionSettled,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            responseVisitDelayMs = behaviorPreferences.temperament.pacing.responseVisitDelayMs,
+        )
+    }
 }
 
 /** One line of the startup sphere's progress narration. */

@@ -947,24 +947,42 @@ fun ChatScreen(
         }.eachCount()
     }
 
-    val receiptMessages = remember(rawMessages, activityRecords, activityOwner, activitySessionId, supervised, supervisedVisibility) {
+    val receiptMessages = remember(
+        rawMessages,
+        activityRecords,
+        activityOwner.transport,
+        activityOwner.contextKey,
+        activitySessionId,
+        supervised,
+        supervisedVisibility.showWorkingStatus,
+    ) {
         if (activityOwner.transport == com.hermesandroid.relay.data.SessionTransport.SSE ||
             (supervised && !supervisedVisibility.showWorkingStatus)
         ) rawMessages else projectChatActivityReceipts(rawMessages, activityRecords, activityOwner.contextKey, activitySessionId)
     }
     val messages = remember(receiptMessages, supervised, supervisedPolicy.capabilities.generatedImages) {
         if (!supervised) receiptMessages
-        else receiptMessages.map { message ->
-            if (message.role == MessageRole.ASSISTANT) {
-                message.copy(
-                    attachments = if (supervisedPolicy.capabilities.generatedImages) {
-                        message.attachments.filter { it.isImage }
+        else {
+            val allowGeneratedImages = supervisedPolicy.capabilities.generatedImages
+            var changed = false
+            val filtered = receiptMessages.map { message ->
+                if (message.role == MessageRole.ASSISTANT) {
+                    val newAttachments = if (allowGeneratedImages) {
+                        if (message.attachments.all { it.isImage }) message.attachments
+                        else message.attachments.filter { it.isImage }
                     } else {
-                        emptyList()
-                    },
-                    cards = emptyList(),
-                )
-            } else message
+                        if (message.attachments.isEmpty()) message.attachments else emptyList()
+                    }
+                    val newCards = if (message.cards.isEmpty()) message.cards else emptyList()
+                    if (newAttachments === message.attachments && newCards === message.cards) {
+                        message
+                    } else {
+                        changed = true
+                        message.copy(attachments = newAttachments, cards = newCards)
+                    }
+                } else message
+            }
+            if (changed) filtered else receiptMessages
         }
     }
     val messageReactionsSupported by chatViewModel.messageReactionsSupported.collectAsState()

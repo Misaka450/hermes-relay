@@ -12,6 +12,8 @@ import com.hermesandroid.relay.data.ChatMessage
 import com.hermesandroid.relay.data.MessageRole
 import com.hermesandroid.relay.ui.components.pet.LocalPetSafeAreaRegistry
 import com.hermesandroid.relay.ui.components.pet.PetSafeAreaRegistry
+import com.hermesandroid.relay.ui.components.avatar.LocalFloatingPet
+import com.hermesandroid.relay.ui.components.avatar.SphereAvatar
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -42,7 +44,10 @@ class MessageBubblePetGeometryTest {
         val perchKey = "$CHAT_PET_ASSISTANT_MESSAGE_PERCH_PREFIX${message.uiKey}"
 
         compose.setContent {
-            CompositionLocalProvider(LocalPetSafeAreaRegistry provides registry) {
+            CompositionLocalProvider(
+                LocalPetSafeAreaRegistry provides registry,
+                LocalFloatingPet provides SphereAvatar,
+            ) {
                 MaterialTheme {
                     MessageBubble(
                         message = message,
@@ -74,5 +79,41 @@ class MessageBubblePetGeometryTest {
             0.01f,
         )
         assertTrue(movedIdentity.bottom <= movedPerch.top)
+    }
+
+    @Test
+    fun petDisabledAttachesNoGeometryRegistrations() {
+        val registry = PetSafeAreaRegistry()
+        val message = ChatMessage(
+            id = "assistant-pet-off",
+            role = MessageRole.ASSISTANT,
+            content = "A response with pet disabled.",
+            timestamp = 1_700_000_000_000L,
+            agentName = "Hermes",
+            thinkingContent = "Internal reasoning",
+        )
+
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalPetSafeAreaRegistry provides registry,
+                LocalFloatingPet provides null,
+            ) {
+                MaterialTheme {
+                    MessageBubble(
+                        message = message,
+                        isFirstInGroup = true,
+                        showThinking = true,
+                        petVisitTargetKey = "chat-message:${message.uiKey}",
+                        petPerchKey = "$CHAT_PET_ASSISTANT_MESSAGE_PERCH_PREFIX${message.uiKey}",
+                    )
+                }
+            }
+        }
+
+        compose.waitForIdle()
+        val snapshot = registry.snapshot("chat")
+        assertTrue(snapshot.perches.isEmpty())
+        assertTrue(snapshot.obstacles.isEmpty())
+        assertTrue(snapshot.visitTargets.isEmpty())
     }
 }

@@ -13,6 +13,7 @@ import android.webkit.WebViewClient
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -224,10 +225,12 @@ fun TerminalWebView(
         }
     }
 
-    AndroidView(
-        factory = { webView },
-        modifier = modifier
-    )
+    key(webView) {
+        AndroidView(
+            factory = { webView },
+            modifier = modifier
+        )
+    }
 }
 
 /**
